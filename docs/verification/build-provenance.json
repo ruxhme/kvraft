@@ -1,0 +1,42 @@
+{
+  "targets": {
+    "aarch64-apple-darwin": {
+      "os": "macOS 27.3",
+      "compiler": "rustc 1.96.0 (ac68faa20 2026-05-25)",
+      "artifact": "kvraft-macos-arm64",
+      "build": "cargo build --release --locked --offline",
+      "wal_backend": "blocking",
+      "mixed_report": "macos-arm64-mixed.json",
+      "binary_sha256": "2f4c4bd503e36e87099f156922943472e85fa2d5347bfe2be6b8103bae8efda1",
+      "mixed_report_sha256": "297d8c4f44dbc56c325c006a6911b5f31db7c0a488b844a4bb6e98e516e97519"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "os": "Ubuntu 24.04.5 LTS",
+      "kernel": "Linux 6.8.0-155-generic aarch64",
+      "compiler": "rustc 1.88.0 (6b00bc388 2025-06-23)",
+      "artifact": "kvraft-linux-arm64",
+      "build": "cargo +1.88.0 build --release --features uring --locked --offline",
+      "wal_backend": "io_uring",
+      "mixed_report": "linux-arm64-mixed.json",
+      "binary_sha256": "8e4196c8f0d8d7c6612e289ccd3dea0e9385b1a1617698b49728d94672e09946",
+      "mixed_report_sha256": "0f2b030e0d995f6fe239cc4647c6a62518dfc442dc838fbdfce59ccf6227ceba"
+    }
+  },
+  "source_sha256": {
+    "Cargo.toml": "be292a617fbacbd99a80ab88b1845bdccdd373cb2c62cc1be7dfcc2e480b91fb",
+    "Cargo.lock": "2fb238111ce34dc4e579ee07d84ce0adb4569903b965f405589cff991530ba56",
+    "src/lib.rs": "e32a09dd2871c2547803dc017395b256190f62219a66bb457c425ce75053d7c0",
+    "src/main.rs": "9c9ac9237f3f7467c0f1e4b8b0e02d03c473cd72cf19edbe09bae332009774b1",
+    "src/protocol.rs": "4d92e466a6cc0ebdd99b545b667337e3e9a16d98a30b8294c22fbb18a6cf22fb",
+    "src/raft/membership.rs": "33c3eb0a5f838152757c43ad1ac30cc356ef5920fa64e79032068a7640b85f8e",
+    "src/raft/session.rs": "3fa80180de9966e04924bb7ddfd6ba5b26a530babdb9aba458b2cee74d1a17a9",
+    "src/raft.rs": "a41b6998dcec50ccdb007603e7a3349a3f0142b995f6d931cd5fde810ad24f36",
+    "src/storage/codec.rs": "84ff17a684dbff2d1609015f48f6cec9ca939acbc415b2e8f7e1f3103a39f519",
+    "src/storage/mod.rs": "ec501d73c14c98bb91c791e389aac14b6a25aa82aef94875442f2304b740e48a",
+    "src/storage/sstable.rs": "f5164552e3285608591983750de78edc1fefef1db1faf440c6c3deb0d09457f2",
+    "src/storage/store.rs": "f081389f646e32114aae98c6377ba44b9c68f435380bd3830e42eab3743f6af8",
+    "src/storage/wal_io.rs": "07216bd371558e45acc67c6b01054d5a7a6e83934816a85afa2abc94724d802e",
+    "scripts/partition-check.py": "dcb867030d5557d903d2104ce4d701b96ca63676c90caa54b5554289c5a5bfe0",
+    "scripts/mixed_failover.py": "bf30007743e79063cd7b9d498224dfff826cc10eaba8adda1ed32f04d4c5a734"
+  }
+}

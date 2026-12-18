@@ -1,0 +1,564 @@
+# Benchmark results
+
+Start with the [release failover run](#sustained-64-kib-mixed-workload-through-leader-crashes), the [verified 64 KiB thermal traces](#cpu-frequency-during-sustained-64-kib-reads), or the [matched Linux YCSB WAL comparison](#release-build-linux-ycsb-wal-comparison). Paths under `target/` refer to working directories from the measured runs. The [release reports](release.md#verify-and-reproduce) link to archived evidence.
+
+
+Captured 2026-12-04 on one Apple M2 arm64 laptop running Darwin 27.2.0 with Rust 1.96.0. Local measurements use a release build, four workers, a 50/50 requested read/write mix, and Zipfian keys with theta 0.99. Cluster runs use a release build with the same mix and key distribution; the staged 500-op comparison uses four clients, with two samples for each newer implementation stage. The 1,000-op cluster run uses eight clients. CPU pinning, warmup, background-load control, and full repeated-run statistics were not used. Treat these as smoke measurements from this machine, not portable performance claims.
+
+## Local storage baseline, before group commit
+
+Command:
+
+    target/release/kvraft bench /tmp/p3-kvraft-localbench.7nmO6n 10000 4 50 zipfian
+
+Setup took 28,676.437 ms and is excluded from operation throughput. Setup writes and measured writes both use durable WAL sync.
+
+| Operation | Count | Ops/s | p50 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 5,042 | 363.13 | 3.92 | 331.58 |
+| Write | 4,958 | 357.08 | 11,897.62 | 56,860.46 |
+| All | 10,000 | 720.21 | 339.00 | 38,791.79 |
+
+## Local storage after group commit
+
+Command:
+
+    target/release/kvraft bench /tmp/p3-kvraft-groupbench.gIMTGI 10000 4 50 zipfian
+
+Setup took 28,904.291 ms. During the measured run, 4,958 writes shared 1,338 WAL syncs, averaging 3.71 records per sync.
+
+| Operation | Count | Ops/s | p50 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 5,042 | 1,279.01 | 3.00 | 461.08 |
+| Write | 4,958 | 1,257.70 | 2,991.62 | 5,890.58 |
+| All | 10,000 | 2,536.71 | 491.62 | 5,679.88 |
+
+This single follow-up run measured 3.52× the total throughput and 3.52× the write throughput of the earlier run on the same machine and workload. The before/after runs were not repeated or load-controlled, so the ratio is an initial observation rather than a stable benchmark result.
+
+## Three-node Raft cluster before incremental log persistence
+
+Command:
+
+    target/release/kvraft bench-cluster 127.0.0.1:7101 500 4 50 zipfian
+
+The old combined `raft.state` implementation ran at a 5,399-entry log. Setup took 17,116.649 ms and is excluded from operation throughput. The leader remained healthy during the measured run.
+
+| Operation | Count | Ops/s | p50 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 251 | 29.29 | 40,762.46 | 72,191.50 |
+| Write | 249 | 29.06 | 95,025.75 | 148,073.88 |
+| All | 500 | 58.35 | 60,007.00 | 142,065.25 |
+
+## Three-node Raft cluster with append-only Raft persistence
+
+Command:
+
+    target/release/kvraft bench-cluster 127.0.0.1:7101 500 4 50 zipfian
+
+The same legacy three-node dataset was migrated before these runs. The two samples reached 138.24 and 133.84 ops/s overall. Setup took 7,329.737 ms and 7,353.990 ms respectively. These samples start with a slightly longer log because the prior run has added entries.
+
+| Sample | Read ops/s | Write ops/s | All ops/s | All p50 (µs) | All p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 69.40 | 68.84 | 138.24 | 24,769.33 | 64,120.33 |
+| 2 | 67.19 | 66.65 | 133.84 | 24,838.50 | 71,051.67 |
+
+## Three-node Raft cluster with proposal and state-machine batching
+
+Raft groups up to 64 concurrent proposals for at most 200 µs, persists them in one journal sync, and replicates them in one AppendEntries batch. The state machine sends committed Put/Delete commands to the local WAL as a batch. The two 500-op samples reached 251.56 and 252.91 ops/s overall. A 1,000-op run reached 404.33 ops/s with eight clients before persistent peer streams were added.
+
+| Run | Setup (ms) | Read ops/s | Write ops/s | All ops/s | All p50 (µs) | All p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 ops, 4 clients, sample 1 | 7,358.186 | 126.28 | 125.28 | 251.56 | 14,529.79 | 35,907.21 |
+| 500 ops, 4 clients, sample 2 | 7,612.712 | 126.96 | 125.95 | 252.91 | 14,913.54 | 32,843.67 |
+| 1,000 ops, 8 clients | 14,884.027 | 203.38 | 200.95 | 404.33 | 17,245.33 | 47,922.21 |
+
+## Three-node cluster with persistent peer streams
+
+Command:
+
+    target/release/kvraft bench-cluster 127.0.0.1:7102 1000 8 50 zipfian
+
+Two further 1,000-op/eight-client samples ran after the previously offline node had caught up and all three peers were healthy. Total throughput measured 390.99 and 435.36 ops/s; the earlier sample without peer connection reuse measured 404.33 ops/s. These results overlap, so this run does not establish a throughput gain from connection reuse. It removes a TCP handshake from steady-state replication and passed reconnect/catch-up checks after a peer restart.
+
+| Sample | Setup (ms) | Read ops/s | Write ops/s | All ops/s | All p50 (µs) | All p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16,418.538 | 196.67 | 194.32 | 390.99 | 17,827.83 | 49,670.58 |
+| 2 | 16,202.366 | 218.99 | 216.37 | 435.36 | 16,082.38 | 44,353.08 |
+
+After the two samples, the leader remained at term 124 with `commit=15140` and `applied=15140`. Its process counters showed 2,995 log entries over 2,291 journal syncs and 3,043 WAL records over 2,291 local syncs. The totals include the follower catch-up after process restart.
+
+Across the staged 500-op samples, the final proposal/state-machine batching results were about 4.3× the initial full-state result. This is an observed comparison rather than a controlled benchmark: the log length grew between stages and the laptop was not isolated. The cluster benchmark overwrites its `cluster-key-` namespace; local benchmarks used separate temporary directories.
+
+## Runtime checks
+
+`cargo test` passed the 14-test suite at the time of the earlier run, including WAL tail recovery and checksum rejection, flush/compaction/reopen behavior, ordered scans, concurrent same-key writes, WAL batch recovery, applied-checkpoint validation, legacy Raft state migration, metadata and log checksum checks, torn-log recovery, conflict replacement, Raft batch sync, single-node commits, and three-node leader failover/restart catch-up.
+
+The live cluster migrated all three nodes from `raft.state` to `raft.meta`/`raft.log`, remained leader-stable through the benchmarks, and returned previously stored values. After node 1 was stopped while leader, node 2 became leader in term 123, read the value committed before the failure, and committed a new write. On the next three-node restart, node 1 caught up its lagging Raft log and applied progress to the leader's commit index. A final clean restart of the rebuilt binary elected node 2 in term 125; all three nodes reached `commit=15141` and `applied=15141`, and both the failover value and benchmark key remained readable. Catch-up applied 36 WAL records in one sync. All benchmark setup and measured operations completed with no redirects or failed requests.
+
+## Snapshot and log compaction check
+
+On 2026-12-05, a release three-node cluster ran three 100-op, four-client, 50/50 uniform mixed samples with the default 1,024-entry threshold. Mean throughput was 256.39 ops/s, mean p50 was 14,107 µs, and mean p99 was 32,548 µs. All nodes reached `commit=472` and `applied=472`; the short run did not cross the default snapshot threshold.
+
+A second release run on the final build set `KVRAFT_SNAPSHOT_AFTER_ENTRIES=16` to stress snapshot creation during a small workload. It measured 222.21 ops/s mean, 13,407 µs mean p50, and 59,405 µs mean p99. All nodes reached `commit=472`, `applied=472`, `snapshot_index=457`, and retained 15 log entries. Each snapshot was about 4.5 KiB. This intentionally frequent-snapshot run is a behavior check, not a comparison with the default threshold or a production performance claim.
+
+The three-process catch-up test commits two 32 MiB values while one follower is offline. Their encoded snapshot exceeds the 64 MiB single-frame limit, so the restarted follower must install it in chunks, then replay the suffix. The test verifies both large values after the original leader stops and a replacement is elected, and checks that the healthy follower stays in the leader's term during catch-up. A 5-second test-only election base allows the deliberately heavy storage workload; production defaults remain unchanged. The release-mode cluster test passed in 17.61 seconds. Snapshot and journal tests cover crash recovery between publication and log replacement, partial-transfer cleanup, stale-transfer expiry, duplicate chunks, and checksum failures. Bulk snapshot writes now happen outside the core lock, replication is isolated per peer, and keepalives protect the other followers during catch-up. CRC32 now uses a compile-time lookup table and is checked against the IEEE check value and a bitwise reference on a 1 MiB input. Deterministic election-timeout tests verify both the default jitter interval and its scaling for slow test nodes. The December 5 suite contained 33 tests; `cargo fmt --check`, `cargo test`, strict clippy, and the release build pass. Range-scan tests cover lower and upper bounds across sparse-index stride boundaries.
+
+## Streaming scans and chunked snapshots
+
+On 2026-12-05, bounded storage scans were changed to seek into each SSTable and merge records incrementally, stopping after the requested number of live values. Tests cover multiple flush generations, version selection, tombstones, limits, and sparse-index boundaries. Raft snapshots above the configured single-frame threshold travel in 1 MiB chunks to a temporary follower file. Tests reject out-of-order and corrupted transfers, accept exact duplicate chunks, deliver leader hints before large Raft frames finish reading, and verify multi-process installation through peer TCP.
+
+Two three-node release-cluster samples completed a 200-op, four-client, 50/50 uniform mixed benchmark. Setup is excluded from measured operation throughput. The second sample used the same persisted cluster after a clean process restart; a previously benchmarked value remained readable, and all nodes reconverged after the run.
+
+| Sample | Setup (ms) | Read ops/s | Write ops/s | All ops/s | All p50 (µs) | All p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3,017.978 | 113.39 | 125.32 | 238.71 | 14,951.33 | 37,929.83 |
+| 2, restart | 3,158.929 | 114.74 | 126.81 | 241.55 | 15,820.71 | 35,220.04 |
+| 3, worker pool, restart | 3,361.234 | 108.96 | 120.43 | 229.39 | 17,055.92 | 36,489.54 |
+
+The first two sample mean was 240.13 ops/s with 15,386 µs p50 and 36,575 µs p99. Sample 3 used the new fixed worker pool; the persisted key was readable after restart, and all nodes reported `commit=918` and `applied=918` in term 3. These runs stayed below the default snapshot threshold. The samples are smoke measurements rather than controlled comparisons; the third run's small throughput difference does not isolate the worker-pool effect.
+
+A separate eight-client release run exercised the final worker pool with 1,000 measured operations and 1,000 setup keys, uniform distribution, and a 50/50 read/write mix. Setup took 13,876.480 ms and is excluded from throughput. It measured 452.04 ops/s with 15,787 µs p50 and 44,932 µs p99. The workload crossed the default snapshot threshold: all nodes reached `commit=2416`, `applied=2416`, `snapshot_index=2052`, and retained 364 log entries. Each node reported `connection_rejections=0`. This sample also includes snapshot compaction and is not directly comparable to the 200-op runs above.
+
+After the early leader-hint reader change, the persisted cluster restarted on the current release build and served a previously written value before another 1,000-op/eight-client uniform run. Setup took 15,390.373 ms; measured throughput was 485.11 ops/s with 14,425 µs p50 and 36,781 µs p99. All nodes converged at `commit=3914`, `applied=3914`, and `snapshot_index=3076`, retaining 838 log entries with zero connection rejections. This sample verifies the current runtime path but does not isolate the reader change's performance effect.
+
+The final release build, with per-peer replication, snapshot keepalives, and table-based CRC32, completed a fresh three-node, 1,000-op, eight-client, uniform 50/50 run. Setup took 16,124.930 ms; measured throughput was 461.09 ops/s (231.93 reads/s, 229.16 writes/s), with p50 15,059 µs and p99 50,579 µs. All nodes reached `commit=1498`, `applied=1498`, and `snapshot_index=1026` with zero rejected connections. A benchmark key remained readable after a clean restart, and all nodes reconverged at `commit=1499` and `applied=1499` in term 2. This sample includes snapshot/compaction state and is not a controlled comparison with prior runs.
+
+A fresh release run after the election-timeout regression checks used the same three-node, 1,000-op, eight-client uniform 50/50 workload. Setup took 15,028.676 ms; measured throughput was 471.42 ops/s (237.12 reads/s, 234.29 writes/s), with p50 15,473 µs and p99 48,749 µs. All nodes converged at `commit=1499`, `applied=1499`, and `snapshot_index=1031` with zero rejected connections. The benchmark key remained readable after a clean restart, when node 2 became leader in term 2. This is a runtime smoke sample, not a controlled comparison or an HFT latency claim.
+
+## December 7 · Verified Zipfian reads and writes
+
+Three consecutive release samples used `scripts/bench-cluster-repeat.sh 127.0.0.1:7103 10000 8 50 zipfian 3` with a fresh three-node cluster on the same Mac. A second cluster ran partition checks concurrently. Each sample loaded 1,000 keys, then measured 5,019 reads and 4,981 writes over persistent connections. Each read had to return its seeded value. Setup time is excluded from throughput.
+
+| Run | Setup (s) | Ops/s | p50 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16.96 | 410.02 | 17.58 | 50.23 | 67.19 | 81.67 |
+| 2 | 17.01 | 416.06 | 17.01 | 48.99 | 64.08 | 74.10 |
+| 3 | 21.76 | 266.08 | 24.92 | 80.02 | 105.12 | 124.13 |
+
+The arithmetic mean of the three rates was 364.05 ops/s. The third sample had slower setup and higher tail latency. Concurrent host load and reuse of the same data directories limit attribution. All nodes reported term 1, commit and applied index 17,944, snapshot index 17,441 and zero rejected connections. The benchmark cluster shut down after the samples.
+
+A separate local storage sample used `kvraft bench <fresh-dir> 2000 8 50 zipfian`. Setup took 5.81 s. The measured 991 reads and 1,009 writes reached 5,436.28 ops/s with p50 1.21 ms, p99 5.68 ms, p99.9 6.75 ms and maximum 8.79 ms. The WAL synced 143 times, averaging 7.06 writes per sync. The local workload uses a different key count and excludes networking and consensus.
+
+## December 10 · Buffered SSTable point reads
+
+Four release samples ran on the same laptop using fresh local stores. Each loaded and flushed 10,000 small records, then ran 50,000 verified uniform reads with eight workers. The sample order was before, after, after, before. Setup time is excluded. Separate Raft partition runs generated concurrent host load.
+
+| Sample | Reads/s | p50 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: |
+| Per-record file reads 1 | 30,533 | 33.67 | 5,749.04 |
+| Per-record file reads 2 | 30,875 | 31.92 | 3,078.62 |
+| Buffered block reads 1 | 337,466 | 7.21 | 132.21 |
+| Buffered block reads 2 | 332,457 | 7.92 | 132.54 |
+
+![Two samples per build of local SSTable throughput and p99 latency](benchmark-storage-2026-12-10.png)
+
+These samples characterize warm point reads from one flushed store. The cluster includes other costs, including TCP, Raft and disk sync.
+
+## December 10 · Upstream YCSB 0.17.0
+
+Each sample used eight YCSB workers on a three-node loopback cluster, a 1,024-record load, 4,000 measured operations and one 1,000-byte field per record. YCSB verified all point read values. The binding checked the order and table bounds of returned scan keys. The runs shared the host with Raft partition checks. Workload E ran separately on the build with network scans.
+
+| Workload | Successful operations | Ops/s | Read or scan p99 (ms) | Update or insert p99 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| A | 1,932 reads, 2,068 updates | 349.01 | 35.94 | 75.33 |
+| B | 3,802 reads, 198 updates | 1,260.24 | 27.82 | 50.24 |
+| C | 4,000 reads | 15,325.67 | 1.36 | — |
+| E | 3,817 scans, 183 inserts | 974.42 | 49.38 | 63.17 |
+
+In A–C, all nodes applied through index 3,291 and reported zero connection rejections. In E, all nodes applied through index 1,248 and reported zero connection rejections. Workload C completed in 261 ms, so its rate is sensitive to short-run variation.
+
+## December 10 · Silent follower
+
+A loopback relay accepted peer connections but withheld replies from one follower. With a 1,000 ms election base on both releases, the previous build took 1,058 ms for the write and 1,413 ms for the subsequent verified read. The peer-worker build completed them in 14.48 ms and 5.54 ms, then the formerly stalled node caught up when its links were restored. This is one fault scenario measured through the CLI.
+
+## December 10 · Connection concurrency
+
+A separate loopback release run configured 96 connection workers per node and loaded 4,096 records. Each Workload C sample completed and verified 25,000 Zipfian point reads. The cluster stayed at term 1 and applied index 4,097 with zero rejected connections.
+
+| YCSB clients | Reads/s | Read p99 (ms) |
+| ---: | ---: | ---: |
+| 1 | 5,559 | 0.684 |
+| 4 | 16,202 | 0.397 |
+| 8 | 23,408 | 0.675 |
+| 16 | 23,878 | 2.125 |
+| 32 | 24,201 | 3.835 |
+| 64 | 23,127 | 15.959 |
+
+The workload reached similar throughput from 8 to 64 clients while tail latency increased. Each row represents one short sample on a laptop also running partition tests.
+
+## December 10 · Partition and restart
+
+A 12-round release run used `--scan --snapshot-every 16`. Every isolated leader refused the point read, write and scan. The harness checked the committed row after healing, forced the former minority back into a read quorum, restarted all nodes and verified all 12 values. The run finished in 81.3 s with zero redirects.
+
+## December 10 · Quorum notifications at 64 clients
+
+The follow-up comparison changed the notification path so new requests wake peer workers and completed replication wakes waiting clients. Each sample used a fresh three-node cluster with 96 connection workers, loaded 4,096 records and verified 100,000 Workload C reads. The order was before, after, after, before.
+
+| Sample | Reads/s | Read p99 (ms) |
+| --- | ---: | ---: |
+| Shared notifications 1 | 22,173 | 34.495 |
+| Shared notifications 2 | 22,894 | 31.135 |
+| Separate notifications 1 | 31,456 | 6.259 |
+| Separate notifications 2 | 31,358 | 5.403 |
+
+The sample pairs show the observed host-level change for this workload. The simultaneous partition tests added background traffic and storage activity.
+
+## December 10–11 · Mixed workload endurance
+
+A fresh three-node release cluster on the same Mac loaded 4,096 one-field, 1,000-byte records. It completed 1,800,000 YCSB Workload A operations using eight clients and a target of 200 ops/s. The measured run took 9,000.056 s and averaged 199.999 ops/s.
+
+| Operation | Successful count | p95 (ms) | p99 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 899,329 | 23.22 | 37.70 | 352.51 |
+| Update | 900,671 | 49.66 | 79.36 | 397.31 |
+
+All reads passed value verification. All nodes ended in term 2 at commit and applied index 904,768, with snapshot index 904,742, 26 retained log entries and zero connection rejections. The one-minute throughput samples ranged from 198.90 to 201.17 ops/s. Concurrent partition tests ran on the same host. Read and update p99 rose together in several intervals. The checked cluster status and logs did not establish a cause.
+
+![One-minute throughput and p99 latency during the 150-minute mixed workload](benchmark-endurance-2026-12-11.png)
+
+After restarting all three nodes from their original directories, they reached term 3 and applied index 904,769. A new Workload C run verified all 10,000 reads. The endurance cluster shut down after that check.
+
+## December 10–11 · Sustained partition recovery
+
+| Pinned release | Rounds | Elapsed | Redirects | Values verified after full restart |
+| --- | ---: | ---: | ---: | ---: |
+| Independent peer workers | 1,963 | 10,262.9 s | 0 | 64 |
+| Peer workers, buffered reads, scans and storage failure handling | 1,410 | 9,736.0 s | 0 | 64 |
+
+The second run used `--scan --snapshot-every 64`. Each round exercised a majority election, explicit minority refusals, convergence after healing and a verified read with the former minority participating. It also checked scan refusal during isolation and the exact committed row after healing. The harness stopped its temporary nodes after checking the latest 64 values. Raw logs are under `target/soak/`.
+
+## December 12 storage and failover verification
+
+An intermediate three-node YCSB Workload E comparison used the Apple M2 host, macOS 27.2.1, APFS, Rust 1.96, 48 connection workers per node and a 4,096-entry snapshot threshold. Each sample loaded 8,192 one-field records of 1,000 bytes on a fresh cluster, then completed 12,000 operations across 16 clients. The baseline preceded SSTable range buffering. The candidate enabled range buffering and tracked the active WAL offset in memory. Both used the blocking backend. A separate partition test ran on the host.
+
+| Run | Build | Throughput (ops/s) | Scan p99 (ms) |
+| ---: | --- | ---: | ---: |
+| 1 | Baseline | 1,196 | 43.33 |
+| 2 | Candidate | 1,577 | 27.49 |
+| 3 | Candidate | 1,444 | 29.30 |
+| 4 | Baseline | 1,309 | 31.47 |
+
+The two-sample averages were 1,253 and 1,510 ops/s, with scan p99 averages of 37.40 and 28.39 ms. These are short-run build comparisons under the same workload. Raw output is under `target/bench-dec12/`.
+
+The final build added sequential buffering when it creates and validates SSTables. A leader change interrupted one load during the first comparison attempt. The complete rerun enabled pre-vote and used a 1,000 ms base election timeout for both builds. All four fresh clusters stayed in term 1, and all 48,000 measured operations completed successfully. The host was also running the fault harness and provisioning the Linux guest.
+
+| Run | Build | Throughput (ops/s) | Scan p99 (ms) |
+| ---: | --- | ---: | ---: |
+| 1 | Baseline | 1,348 | 28.99 |
+| 2 | Final | 1,491 | 33.79 |
+| 3 | Final | 1,492 | 29.14 |
+| 4 | Baseline | 1,418 | 29.34 |
+
+The final build averaged 1,492 ops/s, about 8% above the baseline average of 1,383 ops/s. Mean scan p99 across the two samples rose from 29.17 to 31.46 ms. The final-build nodes reported two completed flushes and zero background compactions. Raw output and cluster status are under `target/bench-dec12-rerun/`.
+
+![Per-run throughput and scan p99 on the YCSB Workload E rerun](benchmark-sstable-2026-12-12.png)
+
+The release build with sequential SSTable buffering passed 47 tests. The three-node checks verified that an isolated follower rejoined with the leader still in term 1, process failure elected a replacement with the value intact, and a one-way partition allowed the leader to step down and a successor to commit a new value. The lost-reply check dropped the committed response at a proxy, killed the original leader, and verified that the retry returned index 2 while preserving a newer overwritten value. A 60-round run with sequenced writes, scans, and a 64-entry snapshot threshold finished in 51.4 seconds, with no redirects and 60 values and retry acknowledgements verified after full restart. Election p50 and p99 were 417.0 and 816.9 ms, including status polling and CLI startup.
+
+A separate 10-minute run finished 728 rounds in 602.1 seconds. It verified the latest 64 values and retry acknowledgements after a full three-node restart with zero redirects. Election p50, p99, and maximum were 417.7, 695.4, and 810.0 ms. That build included the buffered range cursors and WAL offset tracking. The raw log is `target/soak/2026-12-12-verified.log`.
+
+### Local compaction comparison
+
+The fixture contained 50,000 keys written twice, with 512-byte values and 5,000 deletions in the second pass. Both builds started each sample from an identical copy of 14 Level 0 files totaling 52,544,806 bytes. The timer covered the `local compact` process from startup, including open validation, full merge, and durable publication. Baseline samples took 1.084 and 0.976 seconds. Final-build samples took 0.532 and 0.511 seconds. All four runs produced the same SHA-256 hashes for six output SSTables totaling 24,798,914 bytes. Reopened stores returned the latest value and honored the sampled tombstone. The comparison covers manual compaction on one machine. Raw output is under `target/bench-dec12-compaction/`.
+
+### Linux io_uring WAL
+
+The native ARM64 release build used Rust 1.88.0 on an Ubuntu 24.04 Lima VM with Linux 6.8.0-147, three vCPUs, 3 GiB of memory and an ext4 guest filesystem. With `KVRAFT_WAL_BACKEND=io_uring` and pre-vote enabled, all 47 release tests passed, including WAL recovery, manifest crash recovery, and multi-process snapshot catch-up. A separate check reopened one store across both WAL backends before and after compaction and rotation. The reply-loss and one-way failover scenarios also passed using io_uring on all nodes. The native build and test logs are under `target/linux-tools/`.
+
+The local comparison used one Linux release binary, six fresh stores, and 100,000 measured uniform operations with eight workers and a 50% read target per sample. The benchmark verified every returned value. Both backends waited for durable WAL completion before acknowledging writes.
+
+| Backend | Throughput by run (ops/s) | Write p99 by run (ms) |
+| --- | ---: | ---: |
+| Blocking | 24,806 / 25,405 / 23,836 | 1.87 / 0.86 / 1.03 |
+| io_uring | 24,516 / 23,728 / 23,958 | 0.96 / 0.99 / 1.30 |
+
+Blocking averaged 24,682 ops/s and io_uring averaged 24,067 ops/s. Their mean per-run write p99 values were 1.25 and 1.08 ms, with overlapping ranges. These measurements describe the guest and the tested workload. The raw logs, settings, binary digest and CSV are under `target/linux-tools/bench-linux-wal/`.
+
+![Per-run throughput and write p99 for the blocking and io_uring WAL backends](benchmark-linux-wal-2026-12-12.png)
+
+The Linux partition harness also completed 50 rounds using io_uring inside a network namespace. Netem applied 0.15% random packet loss and about 0.5 ms of delay. The kernel reported 216 dropped packets and 138,094 sent. The run finished in 73.6 seconds with zero redirects. It verified all 50 values and retry acknowledgements after restarting the cluster. Election p50 and p99, including status polling and CLI startup, were 743.3 and 1,734.3 ms. Raw output is in `target/linux-tools/netem-guest.log`.
+
+The same Linux binary also ran four three-node `bench-cluster` samples with a fresh cluster per sample, eight workers, 12,000 uniform operations and a 50% read target. Each node used 48 connection workers, pre-vote and a 1,000 ms base election timeout. All clusters stayed in term 1 with zero rejected connections. The benchmark verified every returned read value.
+
+| Backend | Cluster throughput by run (ops/s) | Cluster write p99 by run (ms) |
+| --- | ---: | ---: |
+| Blocking | 8,955 / 9,244 | 4.04 / 3.29 |
+| io_uring | 8,448 / 6,965 | 3.87 / 6.08 |
+
+In the three-node samples, blocking averaged 9,100 ops/s and io_uring averaged 7,706 ops/s. Mean per-run write p99 was 3.66 ms for blocking and 4.97 ms for io_uring. Both modes use blocking Raft journal syncs. Raw command output and per-node status are in `target/linux-tools/bench-linux-cluster/`.
+
+## December 12 live voter changes and retry handling
+
+Six-node CLI runs alternated between voter sets `1,2,3` and `4,5,6`. Each run completed 24 live transitions and restarted the outgoing leader six times. The harness checked the active voter set, matching retry acknowledgements, and a newer overwritten value throughout. One run used macOS with blocking I/O and the other used the Linux ARM64 guest with io_uring. Separate five-node tests withheld each majority independently and exercised rollback and snapshot recovery. The live logs are under `target/soak/` and `target/linux-tools/`.
+
+### Commit calculation under a backlog
+
+An isolated Rust release-mode microbenchmark replayed a replica acknowledgement that did not advance the commit index. It compared the previous log-suffix scan with selecting the majority's match index directly. Both functions used the same in-memory log and match indices on the Apple M2 host. The stable case used five voters and the joint case used two five-voter sets. Each value averages two samples of the calculation, with networking and disk I/O outside the measurement.
+
+| Voter configuration | Uncommitted entries | Suffix scan (µs) | Direct selection (µs) |
+| --- | ---: | ---: | ---: |
+| Stable | 4,096 | 40.54 | 0.014 |
+| Stable | 1,000,000 | 9,649.65 | 0.014 |
+| Joint | 4,096 | 48.80 | 0.032 |
+| Joint | 1,000,000 | 11,853.89 | 0.031 |
+
+The source fixture and raw output are in `target/soak/quorum-backlog-measure.rs` and `target/soak/2026-12-12-quorum-backlog.log`.
+
+### Repeated sequenced writes
+
+Each sample used a fresh three-node macOS cluster and eight persistent clients. Each client committed one mutation during setup, then sent 1,500 copies of that same request during measurement. The harness checked every original commit index and verified that a newer overwrite remained visible. Both builds used blocking local I/O and the same quorum-index calculation. The final build can answer a known retry after confirming a fresh quorum. When it cannot immediately inspect the applied sessions, it uses the proposal path.
+
+| Run | Build | Retries/s | Retry p99 (ms) | Journal entries added |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Baseline | 660 | 26.27 | 12,000 |
+| 2 | Final | 2,821 | 21.93 | 1,335 |
+| 3 | Final | 2,307 | 25.02 | 1,572 |
+| 4 | Baseline | 559 | 28.04 | 12,000 |
+
+Across the two samples per build, mean throughput rose from 609 to 2,564 retries/s and the final build added about 88% fewer journal entries. Neither build added local WAL records during the retry measurement. The raw output is in `target/soak/2026-12-12-retry-benchmark.csv`.
+
+The final release also completed the 24-transition, six-leader-restart run on both platforms. The lost-reply check verified that an isolated leader refused a retry and that the replacement returned the original commit index and preserved a newer value. With io_uring enabled, the Linux packet-loss run completed another 20 partition rounds in 29.2 seconds and checked every retained value and acknowledgement after restart. The kernel recorded 71 packet drops at the configured 0.15% random loss rate. Raw output is under `target/soak/` and `target/linux-tools/`.
+
+The release suite passed 51 tests on macOS and on the Linux ARM64 guest with io_uring enabled. A separate cluster-suite rerun passed on both platforms after the learner fixture began reserving each port until launch.
+
+## Dedicated peer listeners under client load
+
+The new integration test starts three nodes with two client workers and five dedicated Raft workers each. It occupies every client worker with a persistent connection and confirms that an extra client request waits in the queue. The cluster commits a write while the workers are occupied, elects a replacement after the leader is killed, returns the committed value, and commits another write through an existing connection. The test also checks that each listener rejects traffic intended for the other, including an AppendEntries request that would otherwise advance the term. All 52 release tests passed on macOS and on Linux ARM64 with io_uring enabled.
+
+The CLI demo stopped a shared-listener cluster and reopened the same data directories with dedicated peer ports. The stored value remained readable. A separate stalled-peer check completed a write in 11.83 ms and a read in 4.17 ms with one replication link held open by the fault relay.
+
+| Platform and fault setting | Partition rounds | Elapsed (s) | Election p50 (ms) | Election p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| macOS, blocking WAL | 50 | 38.6 | 413.3 | 700.7 |
+| Linux ARM64, io_uring WAL | 30 | 20.1 | 379.1 | 653.1 |
+| Linux ARM64, io_uring WAL and packet loss | 20 | 27.9 | 729.6 | 1,034.4 |
+
+All three runs used sequenced writes and scans, recorded zero redirects, and checked every value and retry acknowledgement after a full restart. The packet-loss run added approximately 0.5 ms delay and 0.15% random loss in a private network namespace. The kernel reported 79 drops and 56,816 packets sent. Election times include status polling and CLI startup. Raw logs are under `target/soak/` and `target/linux-tools/`.
+
+A six-node macOS run with dedicated peer listeners completed 24 transitions between voter sets `1,2,3` and `4,5,6`, including six forced restarts of the outgoing leader. Each round checked the active voter set, the original commit index returned by a retry, and the latest stored value. The highest reported snapshot index reached 116. The raw log is `target/soak/2026-12-12-split-peer-voters.log`.
+
+### Shared and split listeners under a mixed workload
+
+Four macOS samples used fresh three-node clusters, blocking WAL, eight persistent benchmark clients, and 12,000 measured uniform operations with a 50% read target. Each node had 32 connection workers in both modes. Split mode reserved six of them for Raft. All samples stayed in term 1, verified every read, and recorded zero connection rejections.
+
+| Run | Listeners | Throughput (ops/s) | Read p99 (ms) | Write p99 (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Shared | 443 | 28.04 | 47.03 |
+| 2 | Split | 451 | 29.08 | 47.29 |
+| 3 | Split | 478 | 27.31 | 46.07 |
+| 4 | Shared | 442 | 28.78 | 46.88 |
+
+The two samples per mode averaged 443 ops/s with shared listeners and 465 ops/s with split listeners. Mean per-run write p99 was 46.96 and 46.68 ms, respectively. These local samples used spare client workers throughout. Raw benchmark output, node status, and the runner are under `target/bench-split-peer-2026-12-12/`.
+
+### Chunked snapshot catch-up through a dedicated peer listener
+
+The three-node regression stops a follower before the leader compacts its log. It writes two 1 MiB values and sets the single-frame snapshot threshold to 512 KiB to force a chunked transfer when the follower returns. It checks that the follower applies the snapshot and the remaining log entries without a term change. After the leader is killed, the replacement returns the original commit index for a sequenced retry and preserves a later overwrite. The test reopens the recovered follower's store independently and checks every byte of a snapshotted value and a write from the log suffix.
+
+The macOS fault harness also passed the lost-reply and one-way partition checks with dedicated peer listeners enabled. The original leader refused a retry while isolated, and the replacement returned the committed index without overwriting a newer value. The one-way partition check elected a replacement and committed a new write. Raw output is in `target/soak/2026-12-12-split-snapshot-live.log`.
+
+The release suite passed 53 tests on macOS and Linux ARM64 with io_uring enabled. The test fixture binds each port without listening and serializes the release of reservations and child process startup. Some parallel repeats still encountered listener bind errors or membership catch-up timeouts. The suite logs are `target/soak/2026-12-12-split-snapshot-handoff.log` and `target/linux-tools/split-snapshot-complete-2026-12-12.log`.
+
+## December 13 snapshot streaming and follower reads
+
+The Unix integration fixture passes the initial bound client and peer sockets directly to the node processes. This keeps the addresses reserved throughout startup. Three consecutive Linux ARM64 cluster-suite runs passed with io_uring after this change. The latest release suite passed 54 tests on macOS and Linux ARM64. The logs are `target/linux-tools/activation-repeat-2026-12-13.log`, `target/soak/2026-12-13-rpc-timeout-mac.log`, and `target/linux-tools/rpc-timeout-2026-12-13.log`.
+
+### Snapshot reconnects and sender memory
+
+Two real learners caught up from a 67,109,004-byte snapshot. The relay forwarded the first chunk to each learner and dropped both attempts to deliver its acknowledgement. Both streaming transfers resumed at byte 1,048,576 after reconnecting. The baseline began again at byte zero. Both builds installed the data, and the fixture reopened each learner's local store and verified a snapshotted value.
+
+The resident-memory samples below use one macOS leader per trial. They compare the process 1.5 seconds after restarting from its snapshot with the same process while it waits for the first chunk acknowledgement from both learners. The snapshots contained eight deterministic 8 MiB values. Catch-up time includes both dropped acknowledgements, and other partition tests ran on the host.
+
+| Trial | Sender | RSS before (MiB) | RSS during pause (MiB) | Change (MiB) | Catch-up (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Whole-file | 81.6 | 185.9 | +104.2 | 1,774 |
+| 2 | Streaming | 163.8 | 141.6 | −22.1 | 2,257 |
+| 3 | Streaming | 219.9 | 222.8 | +3.0 | 2,996 |
+| 4 | Whole-file | 13.3 | 144.9 | +131.6 | 2,368 |
+
+The starting RSS varied across samples. The streaming sender holds the open file and a bounded chunk per transfer. The elapsed results cover these four local runs. The fixture and samples are `target/soak/snapshot-memory-settled.py` and `target/soak/2026-12-13-snapshot-memory-settled.csv`.
+
+### Follower read barriers
+
+The directed-partition check passed on macOS using both shared and dedicated listeners, and on Linux ARM64 using io_uring and dedicated listeners. It cut replication to a follower while leaving its ReadIndex path open. A read timed out when the follower could obtain an index but could not apply it. A later read returned the new value after replication recovered. An isolated follower refused a read, and a healthy follower served the latest value after the original leader was killed. A separate Linux run verified 60 follower point reads during partitions and 60 follower scans after healing. Raw logs are under `target/soak/` and `target/linux-tools/`.
+
+### Recovering a stalled snapshot acknowledgement
+
+A relay held the first acknowledgement for a small snapshot after the follower installed it. The prior build exceeded the five-second catch-up window. With a two-second timeout on small snapshot RPCs, the leader reconnected and replicated the remaining suffix in 1,948 ms on macOS and 2,001 ms on Linux with io_uring. The three nodes stayed with the original leader. The regression is available through `--check-small-snapshot-retry`.
+
+### Endurance and concurrent follower reads
+
+| Run | Partition rounds | Runtime (s) | Redirects | Election p50 (ms) | Election p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| macOS baseline | 2,284 | 1,801.6 | 0 | 409.5 | 713.6 |
+| macOS with snapshot streaming | 9,306 | 7,201.2 | 0 | 414.9 | 702.1 |
+| Linux ARM64 with io_uring, ReadIndex batching and packet loss | 3,080 | 4,503.0 | 0 | 763.7 | 1,798.2 |
+
+Each run checked 64 retained values and their retry acknowledgements after a full restart. The Linux run additionally verified 3,080 follower point reads during partitions and 3,080 follower scans after healing. The kernel recorded 13,585 dropped packets at the configured 0.15% random loss rate. Raw logs are `target/soak/2026-12-13-peer-baseline.log`, `target/soak/2026-12-13-two-hour-streaming.log`, and `target/linux-tools/netem-batched-readindex-2026-12-13.log`.
+
+A separate 30-minute macOS test checked the real-time order of reads and writes to one monotonically increasing key. It recorded 81,636 acknowledged writes, 162,382 verified reads and 58 forced leader restarts. It recorded 5,028 read errors and 4,929 write errors during the deliberate failover windows. Sequenced retries handled ambiguous writes. Every node returned the final acknowledged value. The fixture and log are `target/soak/read-history-persistent.py` and `target/soak/2026-12-13-read-history-batched-30m.log`.
+
+Four local YCSB Workload C samples used one 1,000-byte field, 2,048 records, 12 client threads and 8,000 verified reads per sample. Leader samples averaged 21,659 ops/s and follower samples averaged 22,475 ops/s on the same cluster while other tests ran on the host. The two follower samples required 1,738 and 1,839 ReadIndex RPCs for 8,000 reads each. The 65,536-byte run reported errors and was excluded. Raw output and status counters are in `target/bench-follower-read-batch-2026-12-13/`.
+
+A shorter 65,536-byte YCSB check loaded 512 records and verified all 256 reads on each of the leader and follower targets. A thread sample during the larger run showed YCSB workers spending time in deterministic value generation and verification. The short runs are recorded as data-integrity checks in `target/bench-follower-large-2026-12-13/`.
+
+### Planned leadership transfers
+
+The release suite passed 56 tests on macOS and on Linux ARM64 with io_uring. The transfer regression held a voter offline until the catch-up deadline. The original leader refused a write during the transfer and accepted it after the timeout. A second request waited for the voter to return and catch up from a snapshot, then completed the election in the next term. It also checked that a learner, a request targeting the leader itself, and a TimeoutNow message with a mismatched log tail were refused. The new leader returned the original index for a sequenced retry and served the updated value.
+
+| Platform | Planned handoffs | Former-leader maintenance restarts | Command p50 (ms) | Command p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| macOS | 48 | 12 | 51.76 | 117.28 |
+| Linux ARM64, io_uring | 48 | 12 | 26.98 | 145.60 |
+
+The command timings include CLI startup and observation of the target's new term. Each sample used a three-second base election timeout. The CLI runs verified 192 reads each and checked that the original retry index survived every handoff. With the TimeoutNow acknowledgement held at the relay, the old leader confirmed success in about 659 ms on macOS and 688 ms on Linux after observing the target lead in the new term.
+
+The same lost-acknowledgement check passed on macOS with the default shared listener. The final macOS build also completed 60 partition rounds with 60 follower point reads, 60 follower scans, no read retries, and 60 retained values checked after restart.
+
+Separate six-node runs on both platforms performed 48 voter-set changes and 12 forced leader restarts each. Each run verified 288 reads across all registered replicas, including learners, and checked the original retry indexes. Logs for the transfer and membership checks are under `target/soak/` and `target/linux-tools/`.
+
+### Full 64 KiB YCSB rerun and positional SSTable reads
+
+The original full run logged negative HDR histogram samples and 20 reads with `SERVICE_UNAVAILABLE`. YCSB 0.17.0 narrowed elapsed nanoseconds to a signed 32-bit integer before dividing by 1,000, which made a verification taking just over 2.147 seconds appear negative. Its verifier also rebuilt each deterministic value by hashing successively longer prefixes. The runner now generates identical bytes using a rolling Java string hash and converts elapsed time to microseconds before narrowing it. A compatibility check compared 54 values with the original jar and recorded an additional verification with a forced 2.25-second delay. [YCSB 0.17.0 CoreWorkload](https://github.com/brianfrankcooper/YCSB/blob/0.17.0/core/src/main/java/site/ycsb/workloads/CoreWorkload.java)
+
+The original binding raised `EOFException` and returned `SERVICE_UNAVAILABLE` when a worker reused its socket after a forced 3.5-second pause. The binding now reconnects before sending when the socket has been idle for 2.5 seconds. The original benchmark log recorded status counts only, so the cause of its individual transport failures remains open. The patched binding verified the full value after the same pause. A four-client test at one operation per second also verified all 16 reads after fixing a separate 32-bit overflow in YCSB’s initial throttle delay. [YCSB 0.17.0 ClientThread](https://github.com/brianfrankcooper/YCSB/blob/0.17.0/core/src/main/java/site/ycsb/ClientThread.java)
+
+The repeat matched the original settings on the Apple M2, macOS 27.2.1, APFS, Rust 1.96, and JDK 23. Each three-node loopback cluster loaded 512 records with one 65,536-byte field. It ran four unlimited-rate Workload C samples in leader, follower, follower, leader order, with 12 clients and 8,000 reads per sample. Both builds used blocking WAL sync, pre-vote, follower reads, and separate client and Raft listeners. The previous server and the final server each completed 32,000 reads with 32,000 successful verifications and zero operation errors. The final rerun averaged 7,447 reads/s across the leader samples and 7,217 reads/s across the follower samples. The leader read p99 ranged from 6.42 to 9.61 ms and the follower read p99 ranged from 5.06 to 5.24 ms. The initial throughput comparison changed direction between samples and included activity from post-load compaction.
+
+Each controlled comparison used four fresh clusters in before, after, after, before order. Sampling began after all replicas had applied index 513, flushed eight MemTables, and finished two compactions. All 256,000 reads across the two comparisons verified successfully and the clusters stayed in term 1. Each cell summarizes four samples. The p99 ranges use the p99 from each sample.
+
+| Comparison | SSTable read path | Leader mean reads/s | Follower mean reads/s | Leader p99 range (ms) | Follower p99 range (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First | Shared seek cursor | 6,833 | 6,189 | 5.81–11.95 | 5.71–9.11 |
+| First | Positional reads | 6,761 | 7,077 | 6.61–10.84 | 4.95–6.22 |
+| Repeat | Shared seek cursor | 6,793 | 6,844 | 5.95–8.03 | 4.92–8.79 |
+| Repeat | Positional reads | 6,387 | 6,505 | 8.06–10.94 | 4.76–8.59 |
+
+Positional reads removed the shared file cursor on macOS and Linux for both buffered blocks and oversized records. Follower throughput rose 14.3% in the first comparison and fell 4.9% in the repeat. Leader throughput fell 1.1% and 6.0%, respectively. The short cluster samples include the JVM verifier, TCP, Raft, and storage on one host. Raw logs, CSV files, and the run commands are under `target/bench-ycsb64-recovery/`.
+
+A separate storage-only comparison reopened the same flushed SSTable for each sample. It held the 512 records with 64 KiB values in a single file. Opening and warming the table were outside the timer. Each single-reader sample verified 12,000 point reads, and each 12-reader sample verified 36,000 point reads. Single-reader throughput averaged 5,991 reads/s before and 5,972 reads/s with positional I/O. With 12 readers, throughput rose from 5,662 to 35,156 reads/s across two samples per build. This measures concurrent reads of one warm immutable file on the Apple M2. The source, inputs, and results are under `target/bench-ycsb64-recovery/`.
+
+The release suite passed 57 tests on macOS and on Linux ARM64 with io_uring. The new storage regression mixed concurrent point reads and scans across buffered and oversized records. A separate 12-round loopback partition run verified follower point reads, follower scans, sequenced writes, and recovery after restart.
+
+### Longer 64 KiB cluster comparison
+
+The longer comparison used four fresh three-node loopback clusters on the Apple M2 in shared-cursor, positional, positional, shared-cursor order. The build pair alternated which role ran first. Each cluster loaded 512 records and used 12 YCSB Workload C clients, a fixed 512 MiB JVM heap, two completed compactions per node, and 24,000 warmup reads per target. Each measured sample ran 300,000 reads in a fresh JVM and reported five-second throughput windows. Across eight samples, all 2.4 million measured reads verified successfully. The nodes stayed in term 1 and reported zero rejected connections. The timed samples lasted 29–52 seconds. The original samples contained 8,000 reads each.
+
+| SSTable read path | Target | Mean reads/s | Reads/s range | Read p99 range (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Shared cursor | Leader | 8,488 | 6,648–10,328 | 3.93–7.01 |
+| Positional reads | Leader | 9,320 | 9,026–9,615 | 5.80–6.26 |
+| Shared cursor | Follower | 8,254 | 6,312–10,196 | 2.24–4.89 |
+| Positional reads | Follower | 8,049 | 5,775–10,322 | 2.72–6.08 |
+
+Follower throughput changed by about 38% between the two samples from the same shared-cursor binary and about 44% between the two samples from the positional binary. In both slower follower samples the three servers consumed roughly 494 µs of CPU per measured read, up from roughly 300 µs in the faster samples. Mean READ time rose from 0.72–0.73 ms to 1.38–1.54 ms, and mean VERIFY time rose from 0.43 ms to 0.50–0.52 ms. Value verification accounted for 25–38% of the combined mean READ and VERIFY latency across all eight samples. The median five-second throughput window after the first was higher in all eight samples. Followers completed 1.25–1.95 reads per ReadIndex RPC. Each replica had eight SSTables holding 478–483 of the loaded records, with the rest in the active MemTable. These measurements cover the whole request path on a shared host and show substantial variation within each build.
+
+A separate storage-only test used the same 512 fully flushed records in one SSTable and in nine SSTables. Each 12-worker sample made 36,000 verified point reads. Over two samples per build and layout, the shared cursor averaged about 5,700 reads/s in both layouts. Positional reads averaged about 35,900 reads/s with one file and 35,400 reads/s with nine. The number of SSTables alone did not account for the gap between the storage-only and cluster comparisons.
+
+### Vectored GET responses
+
+The next server build sent successful GET responses with a header and the existing value buffer in one vectored write when the socket had room. An additional before, after, after, before comparison used the same 300,000-read samples and alternated the role order. All 2.4 million measured reads verified successfully. There were two samples per build and role.
+
+| Response writer | Target | Mean reads/s | Reads/s range | Read p99 range (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Contiguous encoding | Leader | 7,471 | 6,418–8,524 | 6.42–8.15 |
+| Vectored write | Leader | 8,671 | 8,381–8,961 | 3.28–4.02 |
+| Contiguous encoding | Follower | 7,755 | 7,203–8,307 | 3.67–4.56 |
+| Vectored write | Follower | 8,100 | 8,061–8,140 | 3.05–3.23 |
+
+Read p99 was lower in both vectored-write samples for each role. Throughput ranges overlapped. Average server CPU per read across the two samples was within 2% of the previous writer in each role. The results describe the observed loopback runs on one shared host.
+
+The vectored build also completed a continuous, profiled follower run of 1.2 million verified reads in 120.56 seconds, averaging 9,954 reads/s with 3.60 ms read p99. Across the two comparison matrices and the sustained run, all six million timed reads verified and every cluster stayed in term 1. In the Java Flight Recorder data, 98.7% of 7,136 sampled Java execution stacks included value verification and 94.5% included deterministic value generation. In the four-second server stack sample, 65% of sampled client-worker stacks inside the request handler were in the follower read barrier and 32% were checking SSTable records. The server stack sample includes time spent waiting. These profiles identify substantial costs outside the SSTable file cursor. The trigger for the slower periods on the host remains unresolved.
+
+The release suite passed 58 tests on macOS and on Linux ARM64 with io_uring. The new protocol regression compares the generated bytes with the regular encoder and tests empty values, the frame size limit, partial writes and interrupted writes. A live 12-round partition test verified follower point reads, scans and sequenced retry recovery. Benchmark commands, pinned binary digests, profiles, GC logs, node counters and per-sample results are in `target/bench-ycsb64-long/`.
+
+### Slow-period investigation and ARM64 checksums
+
+The follow-up recorded host CPU use, per-process CPU time, memory activity, JVM GC, and Raft counters alongside five-second YCSB windows. All cluster runs used 12 clients, 512 records, one 65,536-byte field, and a fixed 512 MiB JVM heap. Measurements began after 24,000 warmup reads for the target role and after compaction settled.
+
+The unchanged binary reproduced a sustained slowdown during a continuous 1.2 million-read follower run. The medians for the initial, transition, and sustained windows were 9,719, 7,319, and 7,823 reads/s. Other observed processes used 2.10, 4.82, and 1.90 CPU-seconds per five-second window on average. Server CPU cost rose from 322 to 444 µs per read and stayed elevated after other CPU use fell. Host CPU utilization stayed near 99%. Public macOS thermal readings taken during the slow interval reported `fair`, an elevated state. Raft stayed in term 1 with commit and applied index 513 and stable compaction counts. The original runs lacked per-core frequency and thermal traces. [Apple thermal state documentation](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum/fair)
+
+Four temporary CPU workers added about one core of actual CPU use in two controlled intervals. Median five-second throughput changed from 11,040 to 9,874 reads/s in the first interval and from 9,751 to 9,396 reads/s in the second. Median read p99 went from 1.51 to 5.26 ms and from 3.40 to 5.50 ms, respectively. The median later recovered to 10,198 reads/s after the workers exited. A separate temporary scheduling-priority change on the benchmark follower moved the median from 8,398 to 7,595 reads/s during its first full intervention and to 8,010 reads/s after restoration. The host reported `fair` throughout that experiment. The interventions establish that CPU competition and scheduling can move these measurements. The sustained slowdown also coincided with increased per-read CPU cost after competition subsided.
+
+The same binary recovered after cooldown. Its follower windows had a median of 9,910 reads/s in `nominal` and 8,763 reads/s in `fair`. The three servers averaged 299 and 388 µs of CPU per read, respectively. Other observed process activity also rose from 3.63 to 5.46 CPU-seconds per window. The two changes overlapped in this comparison. GC time stayed near 2% of the elapsed time across the diagnostic runs. Core frequency and residency were unavailable through the host metrics used here.
+
+The shared IEEE CRC-32 routine now uses ARM64 CRC instructions when the extension is available and a portable lookup table otherwise. The old server used the table. Both benchmark clusters started after two `nominal` readings ten seconds apart, then measured 1.2 million follower reads and 300,000 leader reads in that order. Both spent most timed windows in `fair`. The baseline leader also saw more background CPU use than the accelerated leader. Each row describes one timed sample.
+
+| CRC-32 implementation | Target | Verified reads | Reads/s | Read p99 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Lookup table | Follower | 1,200,000 | 7,933 | 4.91 |
+| ARM64 CRC instructions | Follower | 1,200,000 | 10,806 | 3.22 |
+| Lookup table | Leader | 300,000 | 5,603 | 8.83 |
+| ARM64 CRC instructions | Leader | 300,000 | 7,287 | 7.73 |
+
+Across the `fair` follower windows, other observed process activity was similar at 5.46 and 5.38 CPU-seconds per five-second window. Server CPU cost averaged 388 µs per read with the lookup table and 156 µs with ARM64 CRC. Median window throughput was 8,763 and 11,204 reads/s, respectively. A separate warm single-SSTable test with 12 readers averaged 30,601 and 183,195 verified reads/s across two samples per build. The cluster totals include TCP, Raft, and full YCSB value verification.
+
+All 6.1 million timed cluster reads verified successfully, and every timed cluster stayed in term 1 with zero connection rejections. The release suite passed 59 tests on macOS and on Linux ARM64 with io_uring. The two builds opened each other's 64 KiB WAL records, and the previous build read the accelerated build's compacted SSTable. A live 12-round partition test passed follower reads, scans, and sequenced retry recovery. Commands, binary digests, per-window telemetry, and raw samples are under `target/bench-ycsb64-cpu/`.
+
+### CPU frequency during sustained 64 KiB reads
+
+On the Apple M2 MacBook Air, the three-node Workload C runs again used 512 records, one 65,536-byte field, 12 clients, a fixed 512 MiB JVM heap, and separate peer listeners. Each role warmed up with 24,000 reads after all three replicas had applied the load and completed compaction. The long follower samples doubled the earlier measurement to 2.4 million reads. Complete runs followed with a 600,000-read leader sample. The host started each run after two `nominal` thermal readings ten seconds apart.
+
+One-second [macmon v0.12.2](https://github.com/vladkens/macmon/tree/v0.12.2) samples supplied per-tier active-state frequency, active residency, CPU power, and mean CPU sensor temperature. The host monitor recorded the public macOS thermal state, other processes’ CPU time, and node health every five seconds. The analysis aligns macmon’s interval deltas with YCSB’s five-second status windows and verifies the final READ and VERIFY counts. [Apple thermal state documentation](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum/fair)
+
+The ARM64 checksum build’s follower run went from 12,966 reads/s and 3.17 GHz on the performance cores in the first third of its windows to 7,674 reads/s and 1.19 GHz in the last third. The efficiency cores held near 2.42 GHz. The peak five-second CPU sensor mean was about 97 °C before the lowest throughput windows. During the last third the median sensor reading fell to 65 °C, performance-core frequency stayed low, and macOS still reported `fair`. Raft stayed in term 1 at commit and applied index 513, with two compactions and no connection rejections.
+
+The December 18 repeat of the leveled compaction build showed the same sequence. Median follower throughput fell from 11,598 to 8,231 reads/s across the first and last thirds, and performance-core frequency from 3.50 to 1.19 GHz. Median background CPU time fell from 6.43 to 3.20 CPU-seconds per five seconds. In `fair` windows with 3–6 CPU-seconds of other observed activity, median throughput was 12,587 reads/s across seven windows above 2.8 GHz and 8,142 reads/s across seven windows below 1.6 GHz. This associates the sustained drop with lower performance-core frequency even when filtering on observed background activity. The macOS thermal state and interval averages leave the exact frequency-control trigger unresolved.
+
+The original portable-checksum build also slowed. Among its `fair` windows, the median was 10,057 reads/s above 2.8 GHz and 6,982 reads/s below 1.6 GHz. Median other-process activity was 2.04 and 2.15 CPU-seconds per window, respectively. Across the three builds, the efficiency-core frequency held near 2.42 GHz during these periods. The cluster ran on one shared host.
+
+| Server build | Follower reads/s | Follower read p99 (ms) | Leader reads/s | Leader read p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Original lookup-table CRC | 7,784 | 3.54 | 7,620 | 6.44 |
+| ARM64 CRC | 9,781 | 3.61 | 9,182 | 5.03 |
+| ARM64 CRC with leveled compaction, December 18 repeat | 10,624 | 3.08 | 9,679 | 4.40 |
+
+The three complete runs verified all 9 million timed reads. An earlier run of the leveled build verified another 2.4 million follower reads at 9,231 reads/s and 3.53 ms read p99 before its leader sample was interrupted. Each row summarizes one run on the shared Mac. The ARM64 CRC row was recorded on December 13. The original and leveled comparison runs were recorded on December 18 under macOS 27.3. The 512-record fixture stayed below the Level 1 compaction budget, so these results describe read behavior under host load. [Aligned CSV](benchmark-64kib-frequency-windows.csv). Raw traces, logs, binary digests, and the rerun harness are under `target/bench-ycsb64-frequency/`.
+
+![Follower throughput, CPU frequency, temperature and other-process CPU time over three 64 KiB runs](benchmark-64kib-frequency.png)
+
+### Indexed SSTable reads and compaction validation
+
+A local storage probe compared the previous leveled build with the per-level key-range index on macOS 27.3. It used two immutable fixtures of four and 512 disjoint Level 1 SSTables. Each file held two 128-byte values. Each single-threaded sample verified 50,000 warm lookups or one-row bounded scans after reopening the same fixture. The order was previous, indexed, indexed, previous. These measurements cover the storage API and warm filesystem cache.
+
+| Level 1 files | Operation | Previous ops/s range | Indexed ops/s range |
+| --- | --- | ---: | ---: |
+| 4 | GET | 1,195,869–1,926,408 | 1,055,800–1,981,660 |
+| 4 | One-row scan | 568,207–572,300 | 1,029,492–1,181,472 |
+| 512 | GET | 277,972–304,098 | 1,569,725–1,602,860 |
+| 512 | One-row scan | 6,205–6,254 | 993,456–999,958 |
+
+At 512 tables, mean throughput reached 5.45 times the previous rate for point reads and 160 times the previous rate for one-row scans. The indexed scan skips files outside the requested range before initializing their cursors. Four-table GET results varied within both builds. The probe, build commands, and individual measurements are under `target/bench-ycsb64-frequency/lookup/`.
+
+The indexed release passed all 62 tests on macOS and on Linux ARM64 with the io_uring WAL. Storage tests checked a real Level 1 byte-budget promotion, tombstones after reopen, overlapping legacy layouts, and recovery before and after manifest rename. An injected rename error removed the unpublished promotion outputs. An injected directory-sync error after rename preserved both generations.
+
+A fresh three-node cluster loaded 1,024 64 KiB records. All three nodes published Level 2 SSTables. At 12 clients, YCSB Workload A completed 1,996 updates and 2,004 verified reads. Workload C verified 24,000 follower reads before and another 24,000 after a full cluster restart. The same release passed 12 partition and failover rounds with 12 verified follower point reads, 12 follower scans, and 12 values recovered after restart. A copy of the previous leveled build’s three persisted node directories started on the indexed release and passed another 24,000 verified follower reads without reloading. A clean source copy built offline and its release executable displayed CLI help. The live and clean-build logs are under `target/bench-ycsb64-frequency/`.
+
+### Sustained 64 KiB mixed workload through leader crashes
+
+The release build ran on a three-node loopback cluster on the Apple M2 with blocking WAL I/O. Eight persistent clients shared a target of 240 operations/s over 192 keys. The requested mix was 50% reads, 40% distinct-value PUTs, and 10% deletes. Each client owned its own key range and used sequenced writes to retry the same payload through failover.
+
+In 360.02 seconds, the cluster completed 75,388 workload operations at an average 209.4 ops/s. This included 37,876 verified GETs, 30,005 PUTs, and 7,507 deletes. Sixty-four logical operations retried before completing. Complete-operation p99 was 55.10 ms for GET, 101.07 ms for PUT, and 95.92 ms for DELETE. These times include retry and reconnect latency.
+
+The test killed the current leader eight times while mutations were in flight. The surviving pair agreed on the replacement in 818–953 ms, with a median of 934 ms measured from the kill request. Each replacement acknowledged at least 600 mutations before the killed process was restarted. Every restarted replica reached the acknowledged checkpoint for that round.
+
+After the last recovery, and again after killing and restarting the entire cluster, all three replicas agreed with the expected state. Each pass checked 576 point reads, including 117 expected misses, and 24 bounded scans. All eight clients replayed their last mutation and received its original commit index. The workload exercised repeatable crashes and exact state recovery on one host. See the [release notes](release.md) for the packaged reports and demo.
+
+The Linux ARM64 release repeated the recovery check in an Ubuntu 24.04.5 guest using io_uring for the WAL. At a target of 180 ops/s it completed 8,163 operations in 48 seconds through three leader crashes. The replacement acknowledged at least 540 writes in each outage. After a full restart, all three replicas agreed on the 192-key workload and the eight retry indices survived. The two platform runs used different durations and target rates.
+
+### Release build Linux YCSB WAL comparison
+
+The release io_uring-capable binary ran all four YCSB 0.17.0 Workload A samples in the same Ubuntu 24.04.5 ARM64 guest on the Apple M2. Each sample started a fresh three-node loopback cluster, loaded 4,096 keys with 1,000-byte values, warmed up for 6,000 operations, and measured 120,000 operations with 12 clients. The order was blocking, io_uring, io_uring, then blocking. Both backends used the same SkipMap, Raft journal, and durability settings.
+
+| WAL backend | Throughput per run (ops/s) | Read p99 per run (ms) | Update p99 per run (ms) |
+| --- | ---: | ---: | ---: |
+| Blocking | 9,152 / 9,671 | 2.91 / 2.45 | 6.66 / 6.20 |
+| io_uring | 9,310 / 9,803 | 3.00 / 2.37 | 6.96 / 6.24 |
+
+All 480,000 measured operations succeeded, including 240,185 reads with matching value verification. Each cluster stayed in term 1. All replicas converged on the measured commit index and reported zero client and peer connection rejections. Throughput averaged 9,412 ops/s for blocking and 9,557 ops/s for io_uring. The throughput and tail-latency ranges overlapped. The average read p99 was 2.68 ms for both backends. The average update p99 was 6.43 ms for blocking and 6.60 ms for io_uring. The run-to-run variation is larger than the difference in average throughput. These results cover the tested guest and workload. [Per-run CSV](verification/linux-ycsb-wal.csv) · [Run settings and binary digest](verification/linux-ycsb-wal-settings.json)
+
+![Throughput, read p99, and update p99 for four matched Linux WAL samples](benchmark-linux-ycsb-wal.png)
+
+Run the same comparison on Linux with the io_uring feature and a JDK installed:
+
+    cargo build --release --features uring --locked
+    python3 scripts/bench-ycsb-wal.py target/linux-ycsb-wal

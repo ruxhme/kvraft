@@ -1,0 +1,1049 @@
+use crate::raft::membership::{decode_configuration, encode_configuration};
+use crate::raft::{ClientSequence, Command, LogEntry, Mutation, Voters};
+use std::io::{self, IoSlice, Read, Write};
+use std::net::TcpStream;
+
+pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SCAN_ROWS: u32 = 1_000;
+const VALUE_RESPONSE_TAG: u8 = 0x82;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientRequest {
+    Ping,
+    Put(Vec<u8>, Vec<u8>),
+    Get(Vec<u8>),
+    Delete(Vec<u8>),
+    Sequenced(ClientSequence, Mutation),
+    Reconfigure {
+        expected_index: u64,
+        voters: Voters,
+    },
+    TransferLeadership(u64),
+    Scan {
+        start: Vec<u8>,
+        end: Option<Vec<u8>>,
+        limit: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientResult {
+    Ok(String),
+    Value(Option<Vec<u8>>),
+    Rows(Vec<(Vec<u8>, Vec<u8>)>),
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    Client(ClientRequest),
+    ClientResult(ClientResult),
+    RequestVote {
+        term: u64,
+        candidate_id: u64,
+        last_index: u64,
+        last_term: u64,
+    },
+    VoteResponse {
+        term: u64,
+        granted: bool,
+    },
+    PreVote {
+        term: u64,
+        candidate_id: u64,
+        last_index: u64,
+        last_term: u64,
+    },
+    PreVoteResponse {
+        current_term: u64,
+        granted: bool,
+    },
+    ReadIndex {
+        term: u64,
+        requester_id: u64,
+    },
+    ReadIndexResponse {
+        term: u64,
+        index: u64,
+    },
+    TimeoutNow {
+        term: u64,
+        leader_id: u64,
+        configuration_index: u64,
+        last_index: u64,
+        last_term: u64,
+    },
+    TimeoutNowResponse {
+        term: u64,
+        accepted: bool,
+    },
+    AppendEntries {
+        term: u64,
+        leader_id: u64,
+        previous_index: u64,
+        previous_term: u64,
+        entries: Vec<LogEntry>,
+        leader_commit: u64,
+    },
+    AppendResponse {
+        term: u64,
+        success: bool,
+        match_index: u64,
+        conflict_index: u64,
+    },
+    InstallSnapshot {
+        term: u64,
+        leader_id: u64,
+        last_included_index: u64,
+        last_included_term: u64,
+        snapshot: Vec<u8>,
+    },
+    InstallSnapshotResponse {
+        term: u64,
+        success: bool,
+        match_index: u64,
+    },
+    InstallSnapshotBegin {
+        term: u64,
+        leader_id: u64,
+        last_included_index: u64,
+        last_included_term: u64,
+        total_bytes: u64,
+    },
+    InstallSnapshotChunk {
+        term: u64,
+        leader_id: u64,
+        last_included_index: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    InstallSnapshotFinish {
+        term: u64,
+        leader_id: u64,
+        last_included_index: u64,
+        last_included_term: u64,
+    },
+    InstallSnapshotChunkResponse {
+        term: u64,
+        success: bool,
+        next_offset: u64,
+    },
+}
+
+pub fn write_frame(stream: &mut TcpStream, message: &Message) -> io::Result<()> {
+    if let Message::ClientResult(ClientResult::Value(Some(value))) = message {
+        write_value_frame(stream, value)?;
+    } else {
+        let payload = encode_message(message)?;
+        stream.write_all(&frame_length(payload.len())?)?;
+        stream.write_all(&payload)?;
+    }
+    stream.flush()
+}
+
+fn frame_length(bytes: usize) -> io::Result<[u8; 4]> {
+    if !(1..=MAX_FRAME_BYTES).contains(&bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "message is outside the frame size limit",
+        ));
+    }
+    Ok((bytes as u32).to_be_bytes())
+}
+
+fn write_value_frame(writer: &mut impl Write, value: &[u8]) -> io::Result<()> {
+    const VALUE_METADATA_BYTES: usize = 6;
+    let length = frame_length(value.len().saturating_add(VALUE_METADATA_BYTES))?;
+    let mut header = [0; 4 + VALUE_METADATA_BYTES];
+    header[..4].copy_from_slice(&length);
+    header[4] = VALUE_RESPONSE_TAG;
+    header[5] = 1;
+    header[6..].copy_from_slice(&(value.len() as u32).to_be_bytes());
+
+    let mut slices = [IoSlice::new(&header), IoSlice::new(value)];
+    let mut remaining = slices.as_mut_slice();
+    while !remaining.is_empty() {
+        match writer.write_vectored(remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub fn read_frame(stream: &mut TcpStream) -> io::Result<Message> {
+    read_frame_with_leader_hint(stream, |_, _| {})
+}
+
+pub fn read_frame_with_leader_hint<F>(
+    stream: &mut TcpStream,
+    on_leader_hint: F,
+) -> io::Result<Message>
+where
+    F: FnMut(u64, u64),
+{
+    read_frame_for_listener(stream, RequestListener::Shared, on_leader_hint)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RequestListener {
+    Shared,
+    Client,
+    Peer,
+}
+
+impl RequestListener {
+    fn accepts(self, tag: u8) -> bool {
+        match self {
+            Self::Shared => true,
+            Self::Client => matches!(tag, 1..=9),
+            Self::Peer => carries_leader_hint(tag) || matches!(tag, 0x10 | 0x1a | 0x1c | 0x1e),
+        }
+    }
+}
+
+fn carries_leader_hint(tag: u8) -> bool {
+    matches!(tag, 0x12 | 0x14 | 0x16..=0x18)
+}
+
+pub(crate) fn read_frame_for_listener<F>(
+    stream: &mut TcpStream,
+    listener: RequestListener,
+    mut on_leader_hint: F,
+) -> io::Result<Message>
+where
+    F: FnMut(u64, u64),
+{
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_FRAME_BYTES {
+        return Err(invalid("wire message length is out of range"));
+    }
+
+    let mut header = [0u8; 17];
+    stream.read_exact(&mut header[..1])?;
+    if !listener.accepts(header[0]) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "message type is unavailable on this listener",
+        ));
+    }
+    let has_leader_header = length >= header.len() && carries_leader_hint(header[0]);
+    let payload = if has_leader_header {
+        stream.read_exact(&mut header[1..])?;
+        let term = u64::from_be_bytes(header[1..9].try_into().unwrap());
+        let leader_id = u64::from_be_bytes(header[9..17].try_into().unwrap());
+        on_leader_hint(term, leader_id);
+
+        let mut payload = vec![0u8; length];
+        payload[..header.len()].copy_from_slice(&header);
+        let mut remaining = &mut payload[header.len()..];
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(1024 * 1024);
+            stream.read_exact(&mut remaining[..chunk_len])?;
+            remaining = &mut remaining[chunk_len..];
+            on_leader_hint(term, leader_id);
+        }
+        payload
+    } else {
+        let mut payload = vec![0u8; length];
+        payload[0] = header[0];
+        stream.read_exact(&mut payload[1..])?;
+        payload
+    };
+    decode_message(&payload)
+}
+
+fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
+    let mut encoder = Encoder::default();
+    match message {
+        Message::Client(ClientRequest::Ping) => encoder.byte(1),
+        Message::Client(ClientRequest::Put(key, value)) => {
+            encoder.byte(2);
+            encoder.bytes(key)?;
+            encoder.bytes(value)?;
+        }
+        Message::Client(ClientRequest::Get(key)) => {
+            encoder.byte(3);
+            encoder.bytes(key)?;
+        }
+        Message::Client(ClientRequest::Delete(key)) => {
+            encoder.byte(4);
+            encoder.bytes(key)?;
+        }
+        Message::Client(ClientRequest::Scan { start, end, limit }) => {
+            encoder.byte(5);
+            encoder.bytes(start)?;
+            encoder.byte(u8::from(end.is_some()));
+            if let Some(end) = end {
+                encoder.bytes(end)?;
+            }
+            encoder.u32(*limit);
+        }
+        Message::Client(ClientRequest::Sequenced(request, mutation)) => {
+            encode_sequenced(&mut encoder, request, mutation, 6)?;
+        }
+        Message::Client(ClientRequest::Reconfigure {
+            expected_index,
+            voters,
+        }) => {
+            encoder.byte(8);
+            encoder.u64(*expected_index);
+            encoder.bytes(&encode_configuration(voters, None))?;
+        }
+        Message::Client(ClientRequest::TransferLeadership(target)) => {
+            encoder.byte(9);
+            encoder.u64(*target);
+        }
+        Message::ClientResult(ClientResult::Ok(message)) => {
+            encoder.byte(0x81);
+            encoder.string(message)?;
+        }
+        Message::ClientResult(ClientResult::Value(value)) => {
+            encoder.byte(VALUE_RESPONSE_TAG);
+            match value {
+                Some(value) => {
+                    encoder.byte(1);
+                    encoder.bytes(value)?;
+                }
+                None => encoder.byte(0),
+            }
+        }
+        Message::ClientResult(ClientResult::Error(message)) => {
+            encoder.byte(0x83);
+            encoder.string(message)?;
+        }
+        Message::ClientResult(ClientResult::Rows(rows)) => {
+            if rows.len() > MAX_SCAN_ROWS as usize {
+                return Err(invalid("too many scan rows"));
+            }
+            encoder.byte(0x84);
+            encoder.u32(rows.len() as u32);
+            for (key, value) in rows {
+                encoder.bytes(key)?;
+                encoder.bytes(value)?;
+            }
+        }
+        Message::RequestVote {
+            term,
+            candidate_id,
+            last_index,
+            last_term,
+        } => {
+            encoder.byte(0x10);
+            encoder.u64(*term);
+            encoder.u64(*candidate_id);
+            encoder.u64(*last_index);
+            encoder.u64(*last_term);
+        }
+        Message::VoteResponse { term, granted } => {
+            encoder.byte(0x11);
+            encoder.u64(*term);
+            encoder.byte(u8::from(*granted));
+        }
+        Message::PreVote {
+            term,
+            candidate_id,
+            last_index,
+            last_term,
+        } => {
+            encoder.byte(0x1a);
+            encoder.u64(*term);
+            encoder.u64(*candidate_id);
+            encoder.u64(*last_index);
+            encoder.u64(*last_term);
+        }
+        Message::PreVoteResponse {
+            current_term,
+            granted,
+        } => {
+            encoder.byte(0x1b);
+            encoder.u64(*current_term);
+            encoder.byte(u8::from(*granted));
+        }
+        Message::ReadIndex { term, requester_id } => {
+            encoder.byte(0x1c);
+            encoder.u64(*term);
+            encoder.u64(*requester_id);
+        }
+        Message::ReadIndexResponse { term, index } => {
+            encoder.byte(0x1d);
+            encoder.u64(*term);
+            encoder.u64(*index);
+        }
+        Message::TimeoutNow {
+            term,
+            leader_id,
+            configuration_index,
+            last_index,
+            last_term,
+        } => {
+            encoder.byte(0x1e);
+            encoder.u64(*term);
+            encoder.u64(*leader_id);
+            encoder.u64(*configuration_index);
+            encoder.u64(*last_index);
+            encoder.u64(*last_term);
+        }
+        Message::TimeoutNowResponse { term, accepted } => {
+            encoder.byte(0x1f);
+            encoder.u64(*term);
+            encoder.byte(u8::from(*accepted));
+        }
+        Message::AppendEntries {
+            term,
+            leader_id,
+            previous_index,
+            previous_term,
+            entries,
+            leader_commit,
+        } => {
+            encoder.byte(0x12);
+            encoder.u64(*term);
+            encoder.u64(*leader_id);
+            encoder.u64(*previous_index);
+            encoder.u64(*previous_term);
+            encoder.u64(*leader_commit);
+            encoder.u32(u32::try_from(entries.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "too many log entries")
+            })?);
+            for entry in entries {
+                encoder.u64(entry.term);
+                encode_command(&mut encoder, &entry.command)?;
+            }
+        }
+        Message::AppendResponse {
+            term,
+            success,
+            match_index,
+            conflict_index,
+        } => {
+            encoder.byte(0x13);
+            encoder.u64(*term);
+            encoder.byte(u8::from(*success));
+            encoder.u64(*match_index);
+            encoder.u64(*conflict_index);
+        }
+        Message::InstallSnapshot {
+            term,
+            leader_id,
+            last_included_index,
+            last_included_term,
+            snapshot,
+        } => {
+            encoder.byte(0x14);
+            encoder.u64(*term);
+            encoder.u64(*leader_id);
+            encoder.u64(*last_included_index);
+            encoder.u64(*last_included_term);
+            encoder.bytes(snapshot)?;
+        }
+        Message::InstallSnapshotResponse {
+            term,
+            success,
+            match_index,
+        } => {
+            encoder.byte(0x15);
+            encoder.u64(*term);
+            encoder.byte(u8::from(*success));
+            encoder.u64(*match_index);
+        }
+        Message::InstallSnapshotBegin {
+            term,
+            leader_id,
+            last_included_index,
+            last_included_term,
+            total_bytes,
+        } => {
+            encoder.byte(0x16);
+            encoder.u64(*term);
+            encoder.u64(*leader_id);
+            encoder.u64(*last_included_index);
+            encoder.u64(*last_included_term);
+            encoder.u64(*total_bytes);
+        }
+        Message::InstallSnapshotChunk {
+            term,
+            leader_id,
+            last_included_index,
+            offset,
+            bytes,
+        } => {
+            encoder.byte(0x17);
+            encoder.u64(*term);
+            encoder.u64(*leader_id);
+            encoder.u64(*last_included_index);
+            encoder.u64(*offset);
+            encoder.bytes(bytes)?;
+        }
+        Message::InstallSnapshotFinish {
+            term,
+            leader_id,
+            last_included_index,
+            last_included_term,
+        } => {
+            encoder.byte(0x18);
+            encoder.u64(*term);
+            encoder.u64(*leader_id);
+            encoder.u64(*last_included_index);
+            encoder.u64(*last_included_term);
+        }
+        Message::InstallSnapshotChunkResponse {
+            term,
+            success,
+            next_offset,
+        } => {
+            encoder.byte(0x19);
+            encoder.u64(*term);
+            encoder.byte(u8::from(*success));
+            encoder.u64(*next_offset);
+        }
+    }
+    Ok(encoder.data)
+}
+
+fn decode_message(payload: &[u8]) -> io::Result<Message> {
+    let mut decoder = Decoder::new(payload);
+    let message = match decoder.byte()? {
+        1 => Message::Client(ClientRequest::Ping),
+        2 => Message::Client(ClientRequest::Put(decoder.bytes()?, decoder.bytes()?)),
+        3 => Message::Client(ClientRequest::Get(decoder.bytes()?)),
+        4 => Message::Client(ClientRequest::Delete(decoder.bytes()?)),
+        5 => Message::Client(ClientRequest::Scan {
+            start: decoder.bytes()?,
+            end: decoder.bool()?.then(|| decoder.bytes()).transpose()?,
+            limit: decoder.u32()?,
+        }),
+        tag @ (6 | 7) => {
+            let (request, mutation) = decode_sequenced(&mut decoder, tag == 6)?;
+            Message::Client(ClientRequest::Sequenced(request, mutation))
+        }
+        8 => {
+            let expected_index = decoder.u64()?;
+            let (voters, outgoing) = decode_configuration(&decoder.bytes()?)?;
+            if outgoing.is_some() {
+                return Err(invalid(
+                    "a client reconfiguration must specify one voter set",
+                ));
+            }
+            Message::Client(ClientRequest::Reconfigure {
+                expected_index,
+                voters,
+            })
+        }
+        9 => Message::Client(ClientRequest::TransferLeadership(decoder.u64()?)),
+        0x81 => Message::ClientResult(ClientResult::Ok(decoder.string()?)),
+        VALUE_RESPONSE_TAG => {
+            let value = match decoder.byte()? {
+                0 => None,
+                1 => Some(decoder.bytes()?),
+                _ => return Err(invalid("invalid value response")),
+            };
+            Message::ClientResult(ClientResult::Value(value))
+        }
+        0x83 => Message::ClientResult(ClientResult::Error(decoder.string()?)),
+        0x84 => {
+            let count = decoder.u32()?;
+            if count > MAX_SCAN_ROWS {
+                return Err(invalid("too many scan rows"));
+            }
+            let mut rows = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                rows.push((decoder.bytes()?, decoder.bytes()?));
+            }
+            Message::ClientResult(ClientResult::Rows(rows))
+        }
+        0x10 => Message::RequestVote {
+            term: decoder.u64()?,
+            candidate_id: decoder.u64()?,
+            last_index: decoder.u64()?,
+            last_term: decoder.u64()?,
+        },
+        0x11 => Message::VoteResponse {
+            term: decoder.u64()?,
+            granted: decoder.bool()?,
+        },
+        0x1a => Message::PreVote {
+            term: decoder.u64()?,
+            candidate_id: decoder.u64()?,
+            last_index: decoder.u64()?,
+            last_term: decoder.u64()?,
+        },
+        0x1b => Message::PreVoteResponse {
+            current_term: decoder.u64()?,
+            granted: decoder.bool()?,
+        },
+        0x1c => Message::ReadIndex {
+            term: decoder.u64()?,
+            requester_id: decoder.u64()?,
+        },
+        0x1d => Message::ReadIndexResponse {
+            term: decoder.u64()?,
+            index: decoder.u64()?,
+        },
+        0x1e => Message::TimeoutNow {
+            term: decoder.u64()?,
+            leader_id: decoder.u64()?,
+            configuration_index: decoder.u64()?,
+            last_index: decoder.u64()?,
+            last_term: decoder.u64()?,
+        },
+        0x1f => Message::TimeoutNowResponse {
+            term: decoder.u64()?,
+            accepted: decoder.bool()?,
+        },
+        0x12 => {
+            let term = decoder.u64()?;
+            let leader_id = decoder.u64()?;
+            let previous_index = decoder.u64()?;
+            let previous_term = decoder.u64()?;
+            let leader_commit = decoder.u64()?;
+            let count = decoder.u32()? as usize;
+            if count > 1_000_000 {
+                return Err(invalid("AppendEntries contains too many records"));
+            }
+            if count > decoder.data.len().saturating_sub(decoder.position) / 9 {
+                return Err(invalid(
+                    "AppendEntries count exceeds the remaining message bytes",
+                ));
+            }
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                entries.push(LogEntry {
+                    term: decoder.u64()?,
+                    command: decode_command(&mut decoder)?,
+                });
+            }
+            Message::AppendEntries {
+                term,
+                leader_id,
+                previous_index,
+                previous_term,
+                entries,
+                leader_commit,
+            }
+        }
+        0x13 => Message::AppendResponse {
+            term: decoder.u64()?,
+            success: decoder.bool()?,
+            match_index: decoder.u64()?,
+            conflict_index: decoder.u64()?,
+        },
+        0x14 => Message::InstallSnapshot {
+            term: decoder.u64()?,
+            leader_id: decoder.u64()?,
+            last_included_index: decoder.u64()?,
+            last_included_term: decoder.u64()?,
+            snapshot: decoder.bytes()?,
+        },
+        0x15 => Message::InstallSnapshotResponse {
+            term: decoder.u64()?,
+            success: decoder.bool()?,
+            match_index: decoder.u64()?,
+        },
+        0x16 => Message::InstallSnapshotBegin {
+            term: decoder.u64()?,
+            leader_id: decoder.u64()?,
+            last_included_index: decoder.u64()?,
+            last_included_term: decoder.u64()?,
+            total_bytes: decoder.u64()?,
+        },
+        0x17 => Message::InstallSnapshotChunk {
+            term: decoder.u64()?,
+            leader_id: decoder.u64()?,
+            last_included_index: decoder.u64()?,
+            offset: decoder.u64()?,
+            bytes: decoder.bytes()?,
+        },
+        0x18 => Message::InstallSnapshotFinish {
+            term: decoder.u64()?,
+            leader_id: decoder.u64()?,
+            last_included_index: decoder.u64()?,
+            last_included_term: decoder.u64()?,
+        },
+        0x19 => Message::InstallSnapshotChunkResponse {
+            term: decoder.u64()?,
+            success: decoder.bool()?,
+            next_offset: decoder.u64()?,
+        },
+        _ => return Err(invalid("unknown wire message type")),
+    };
+    decoder.finish()?;
+    Ok(message)
+}
+
+fn encode_command(encoder: &mut Encoder, command: &Command) -> io::Result<()> {
+    match command {
+        Command::Noop => encoder.byte(0),
+        Command::Put(key, value) => {
+            encoder.byte(1);
+            encoder.bytes(key)?;
+            encoder.bytes(value)?;
+        }
+        Command::Delete(key) => {
+            encoder.byte(2);
+            encoder.bytes(key)?;
+        }
+        Command::Sequenced(request, mutation) => encode_sequenced(encoder, request, mutation, 3)?,
+        Command::Configuration { voters, outgoing } => {
+            encoder.byte(5);
+            encoder.bytes(&encode_configuration(voters, outgoing.as_ref()))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_command(decoder: &mut Decoder<'_>) -> io::Result<Command> {
+    match decoder.byte()? {
+        0 => Ok(Command::Noop),
+        1 => Ok(Command::Put(decoder.bytes()?, decoder.bytes()?)),
+        2 => Ok(Command::Delete(decoder.bytes()?)),
+        tag @ (3 | 4) => {
+            let (request, mutation) = decode_sequenced(decoder, tag == 3)?;
+            Ok(Command::Sequenced(request, mutation))
+        }
+        5 => {
+            let (voters, outgoing) = decode_configuration(&decoder.bytes()?)?;
+            Ok(Command::Configuration { voters, outgoing })
+        }
+        _ => Err(invalid("unknown replicated command")),
+    }
+}
+
+fn encode_sequenced(
+    encoder: &mut Encoder,
+    request: &ClientSequence,
+    mutation: &Mutation,
+    put_tag: u8,
+) -> io::Result<()> {
+    let (key, value) = match mutation {
+        Mutation::Put(key, value) => (key, Some(value)),
+        Mutation::Delete(key) => (key, None),
+    };
+    encoder.byte(put_tag + u8::from(value.is_none()));
+    encoder
+        .data
+        .extend_from_slice(&request.client_id.to_be_bytes());
+    encoder.u64(request.sequence);
+    encoder.bytes(key)?;
+    if let Some(value) = value {
+        encoder.bytes(value)?;
+    }
+    Ok(())
+}
+
+fn decode_sequenced(
+    decoder: &mut Decoder<'_>,
+    put: bool,
+) -> io::Result<(ClientSequence, Mutation)> {
+    let request = ClientSequence {
+        client_id: u128::from_be_bytes(decoder.take(16)?.try_into().unwrap()),
+        sequence: decoder.u64()?,
+    };
+    let key = decoder.bytes()?;
+    let mutation = if put {
+        Mutation::Put(key, decoder.bytes()?)
+    } else {
+        Mutation::Delete(key)
+    };
+    Ok((request, mutation))
+}
+
+#[derive(Default)]
+struct Encoder {
+    data: Vec<u8>,
+}
+
+impl Encoder {
+    fn byte(&mut self, value: u8) {
+        self.data.push(value);
+    }
+    fn u32(&mut self, value: u32) {
+        self.data.extend_from_slice(&value.to_be_bytes());
+    }
+    fn u64(&mut self, value: u64) {
+        self.data.extend_from_slice(&value.to_be_bytes());
+    }
+    fn bytes(&mut self, value: &[u8]) -> io::Result<()> {
+        let length = u32::try_from(value.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "field is too large"))?;
+        self.u32(length);
+        self.data.extend_from_slice(value);
+        Ok(())
+    }
+    fn string(&mut self, value: &str) -> io::Result<()> {
+        self.bytes(value.as_bytes())
+    }
+}
+
+struct Decoder<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+    fn take(&mut self, count: usize) -> io::Result<&'a [u8]> {
+        let end = self
+            .position
+            .checked_add(count)
+            .ok_or_else(|| invalid("wire offset overflow"))?;
+        if end > self.data.len() {
+            return Err(invalid("truncated wire message"));
+        }
+        let result = &self.data[self.position..end];
+        self.position = end;
+        Ok(result)
+    }
+    fn byte(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn bool(&mut self) -> io::Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid("invalid boolean field")),
+        }
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let length = self.u32()? as usize;
+        if length > MAX_FRAME_BYTES {
+            return Err(invalid("wire field is too large"));
+        }
+        Ok(self.take(length)?.to_vec())
+    }
+    fn string(&mut self) -> io::Result<String> {
+        String::from_utf8(self.bytes()?).map_err(|_| invalid("wire string is not UTF-8"))
+    }
+    fn finish(&self) -> io::Result<()> {
+        if self.position == self.data.len() {
+            Ok(())
+        } else {
+            Err(invalid("wire message has trailing bytes"))
+        }
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn value_frame_matches_the_regular_encoding_after_short_writes() -> io::Result<()> {
+        struct ShortWriter {
+            bytes: Vec<u8>,
+            limit: usize,
+            interrupt: bool,
+        }
+
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(bytes)])
+            }
+
+            fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let start = self.bytes.len();
+                for buffer in buffers {
+                    let available = self.limit - (self.bytes.len() - start);
+                    self.bytes
+                        .extend_from_slice(&buffer[..buffer.len().min(available)]);
+                }
+                Ok(self.bytes.len() - start)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for value in [Vec::new(), (0..65_536).map(|index| index as u8).collect()] {
+            let mut writer = ShortWriter {
+                bytes: Vec::new(),
+                limit: 7,
+                interrupt: true,
+            };
+            write_value_frame(&mut writer, &value)?;
+            let message = Message::ClientResult(ClientResult::Value(Some(value)));
+            let payload = encode_message(&message)?;
+            assert_eq!(writer.bytes[..4], frame_length(payload.len())?);
+            assert_eq!(writer.bytes[4..], payload);
+            assert_eq!(decode_message(&writer.bytes[4..])?, message);
+        }
+
+        let mut stalled = ShortWriter {
+            bytes: Vec::new(),
+            limit: 0,
+            interrupt: false,
+        };
+        assert_eq!(
+            write_value_frame(&mut stalled, b"value")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert!(frame_length(MAX_FRAME_BYTES).is_ok());
+        assert_eq!(
+            frame_length(MAX_FRAME_BYTES + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_index_messages_round_trip() -> io::Result<()> {
+        let request = Message::ReadIndex {
+            term: 7,
+            requester_id: 2,
+        };
+        let payload = encode_message(&request)?;
+        assert!(RequestListener::Peer.accepts(payload[0]));
+        assert!(!RequestListener::Client.accepts(payload[0]));
+        assert!(!carries_leader_hint(payload[0]));
+        assert_eq!(decode_message(&payload)?, request);
+        let response = Message::ReadIndexResponse { term: 7, index: 42 };
+        assert_eq!(decode_message(&encode_message(&response)?)?, response);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_install_messages_round_trip() -> io::Result<()> {
+        let request = Message::InstallSnapshot {
+            term: 7,
+            leader_id: 2,
+            last_included_index: 512,
+            last_included_term: 6,
+            snapshot: vec![1, 2, 3, 4],
+        };
+        match decode_message(&encode_message(&request)?)? {
+            Message::InstallSnapshot {
+                term,
+                leader_id,
+                last_included_index,
+                last_included_term,
+                snapshot,
+            } => {
+                assert_eq!(term, 7);
+                assert_eq!(leader_id, 2);
+                assert_eq!(last_included_index, 512);
+                assert_eq!(last_included_term, 6);
+                assert_eq!(snapshot, vec![1, 2, 3, 4]);
+            }
+            _ => panic!("decoded a different message type"),
+        }
+
+        let response = Message::InstallSnapshotResponse {
+            term: 7,
+            success: true,
+            match_index: 512,
+        };
+        match decode_message(&encode_message(&response)?)? {
+            Message::InstallSnapshotResponse {
+                term,
+                success,
+                match_index,
+            } => {
+                assert_eq!(term, 7);
+                assert!(success);
+                assert_eq!(match_index, 512);
+            }
+            _ => panic!("decoded a different response type"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_snapshot_messages_round_trip() -> io::Result<()> {
+        let messages = [
+            Message::InstallSnapshotBegin {
+                term: 9,
+                leader_id: 3,
+                last_included_index: 4096,
+                last_included_term: 8,
+                total_bytes: 128 * 1024 * 1024,
+            },
+            Message::InstallSnapshotChunk {
+                term: 9,
+                leader_id: 3,
+                last_included_index: 4096,
+                offset: 1024,
+                bytes: vec![7; 4096],
+            },
+            Message::InstallSnapshotFinish {
+                term: 9,
+                leader_id: 3,
+                last_included_index: 4096,
+                last_included_term: 8,
+            },
+            Message::InstallSnapshotChunkResponse {
+                term: 9,
+                success: true,
+                next_offset: 5120,
+            },
+        ];
+        for message in messages {
+            assert_eq!(decode_message(&encode_message(&message)?)?, message);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn leader_hint_is_delivered_before_the_rest_of_the_frame() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut writer = TcpStream::connect(listener.local_addr()?)?;
+        let (mut reader, _) = listener.accept()?;
+        let request = Message::AppendEntries {
+            term: 5,
+            leader_id: 2,
+            previous_index: 11,
+            previous_term: 4,
+            entries: vec![LogEntry {
+                term: 5,
+                command: Command::Noop,
+            }],
+            leader_commit: 11,
+        };
+        let payload = encode_message(&request)?;
+        writer.write_all(&(payload.len() as u32).to_be_bytes())?;
+        writer.write_all(&payload[..17])?;
+
+        let (hint_sender, hint_receiver) = mpsc::channel();
+        let reader_thread = thread::spawn(move || {
+            read_frame_with_leader_hint(&mut reader, |term, leader_id| {
+                let _ = hint_sender.send((term, leader_id));
+            })
+        });
+        assert_eq!(
+            hint_receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("leader hint was not delivered before the full frame"),
+            (5, 2)
+        );
+        writer.write_all(&payload[17..])?;
+        assert_eq!(
+            reader_thread.join().expect("frame reader panicked")?,
+            request
+        );
+        Ok(())
+    }
+}

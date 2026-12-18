@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  release-tests:
+    name: ${{ matrix.runner }} / Rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            rust: '1.88.0'
+          - runner: macos-15
+            rust: '1.96.0'
+    env:
+      KVRAFT_WAL_BACKEND: blocking
+      RUST_TOOLCHAIN: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+      - name: Formatting
+        if: runner.os == 'macOS'
+        run: cargo +"$RUST_TOOLCHAIN" fmt --all -- --check
+      - name: Clippy
+        if: runner.os == 'macOS'
+        run: cargo +"$RUST_TOOLCHAIN" clippy --all-targets --all-features --locked -- -D warnings
+      - name: Release tests
+        run: cargo +"$RUST_TOOLCHAIN" test --release --all-features --locked
+      - name: Build release
+        run: cargo +"$RUST_TOOLCHAIN" build --release --all-features --locked
+      - name: Live failover demo
+        run: ./scripts/demo.sh

@@ -1,0 +1,5 @@
+sample,backend,operations,reads,updates,operations_per_second,read_p99_us,update_p99_us,leader_wal_syncs,leader_raft_syncs
+1,blocking,120000,60005,59995,9151.92,2911,6655,6923,6938
+2,io_uring,120000,59979,60021,9310.26,2999,6959,6854,6869
+3,io_uring,120000,60071,59929,9803.12,2367,6235,6799,6814
+4,blocking,120000,60130,59870,9671.18,2445,6199,6805,6820
