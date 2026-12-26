@@ -34,6 +34,6 @@ The package generator reads the version from Cargo, selects project source and d
 
 The demo and benchmarks run on loopback. The deployment described in this release assumes a trusted network, a stable peer-address registry, and filesystems that honor the documented sync and rename semantics.
 
-## GitHub release handoff
+## GitHub release and CI
 
-The source repository is intended for the public `main` branch. Publish the `v0.1.0` tag from the tested commit. Attach the source archive, both native archives, and `SHA256SUMS` to the GitHub Release. The GitHub Actions workflow is configured to run the release tests and failover demo on Linux x86-64 and macOS ARM64. It builds the Linux io_uring feature, and the Linux ARM64 report records a separate run with that WAL selected. [Import local code to GitHub](https://docs.github.com/en/migrations/importing-source-code/using-the-command-line-to-import-source-code/adding-locally-hosted-code-to-github)
+The public `v0.1.0` release contains the source archive, both native archives, and `SHA256SUMS`. The first GitHub Actions run passed the release tests and failover demo on Linux x86-64 and macOS ARM64. CI builds the Linux io_uring feature and runs with the blocking WAL. The Linux ARM64 report records a separate verification run with the ring selected. [GitHub release](https://github.com/ruxhme/kvraft/releases/tag/v0.1.0) · [First CI run](https://github.com/ruxhme/kvraft/actions/runs/50350048044)

@@ -33,7 +33,7 @@ pub struct Record {
 }
 
 pub(super) struct RecordRef<'a> {
-    sequence: u64,
+    pub sequence: u64,
     pub key: &'a [u8],
     value: Option<&'a [u8]>,
 }
@@ -159,26 +159,41 @@ pub(super) fn read_record_sequential(
     position: &mut u64,
     end: u64,
 ) -> io::Result<Option<Record>> {
+    let mut body = Vec::new();
+    Ok(read_record_ref(reader, position, end, &mut body)?.map(RecordRef::into_owned))
+}
+
+pub(super) fn read_record_ref<'a>(
+    reader: &mut impl Read,
+    position: &mut u64,
+    end: u64,
+    body: &'a mut Vec<u8>,
+) -> io::Result<Option<RecordRef<'a>>> {
     if *position == end {
         return Ok(None);
     }
-    if end.saturating_sub(*position) < 8 {
+    let remaining = end.saturating_sub(*position);
+    if remaining < 8 {
         return Err(invalid("truncated record frame"));
     }
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes)?;
     let body_len = frame_body_len(len_bytes)?;
     let frame_len = 4u64 + body_len as u64 + 4;
-    if (*position).saturating_add(frame_len) > end {
+    if frame_len > remaining {
         return Err(invalid("truncated record frame"));
     }
-    let mut body = vec![0u8; body_len];
-    reader.read_exact(&mut body)?;
+    if body.capacity() < body_len {
+        *body = vec![0; body_len];
+    } else {
+        body.resize(body_len, 0);
+    }
+    reader.read_exact(body)?;
     let mut crc_bytes = [0u8; 4];
     reader.read_exact(&mut crc_bytes)?;
-    let record = decode_checked(&body, crc_bytes)?;
+    let record = decode_checked(body, crc_bytes)?;
     *position += frame_len;
-    Ok(Some(record.into_owned()))
+    Ok(Some(record))
 }
 
 pub(crate) struct Crc32(u32);

@@ -424,6 +424,38 @@ fn buffered_sstable_reads_detect_record_corruption_after_open() -> io::Result<()
 }
 
 #[test]
+fn oversized_sstable_records_are_validated_on_lookup_and_reopen() -> io::Result<()> {
+    for size in [65_536, 256 * 1024] {
+        let directory = TempDir::new();
+        let store = Store::open(directory.path(), options())?;
+        let value = vec![17; size];
+        store.put(b"k", &value)?;
+        store.flush()?;
+        drop(store);
+
+        let store = Store::open(directory.path(), options())?;
+        assert_eq!(store.get(b"k")?, Some(value));
+        let path = directory.path().join("table-00000000000000000001-L0.sst");
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        // Leave the frame shape intact and change its final payload byte.
+        let value_start = 25 + 4 + 17 + 1;
+        file.seek(SeekFrom::Start(value_start + size as u64 - 1))?;
+        file.write_all(&[18])?;
+        assert!(
+            store
+                .get(b"k")
+                .unwrap_err()
+                .to_string()
+                .contains("checksum")
+        );
+        drop(store);
+        let error = Store::open(directory.path(), options()).err().unwrap();
+        assert!(error.to_string().contains("checksum"));
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_stride_tables_merge_with_byte_blocks() -> io::Result<()> {
     let directory = TempDir::new();
     let store = Store::open(directory.path(), options())?;

@@ -1,5 +1,5 @@
 use super::codec::{
-    Record, encode_record_into, invalid, read_block_record, read_record_sequential,
+    Record, encode_record_into, invalid, read_block_record, read_record_ref, read_record_sequential,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -338,32 +338,33 @@ impl Sstable {
         let mut scan = HEADER_LEN;
         file.seek(SeekFrom::Start(scan))?;
         let mut max_sequence = 0;
-        let mut previous_key: Option<Vec<u8>> = None;
+        let mut previous_key = Vec::new();
         let mut sparse_position = 0usize;
         let mut layout = BlockLayout::default();
+        let mut body = Vec::new();
         for _ in 0..entry_count {
             let record_offset = scan;
-            let record = read_record_sequential(&mut file, &mut scan, index_offset)?
+            let record = read_record_ref(&mut file, &mut scan, index_offset, &mut body)?
                 .ok_or_else(|| invalid("SSTable has fewer records than declared"))?;
             if record.key.is_empty() {
                 return Err(invalid("SSTable contains an empty key"));
             }
-            if previous_key
-                .as_ref()
-                .is_some_and(|previous| previous >= &record.key)
-            {
+            if previous_key.as_slice() >= record.key {
                 return Err(invalid("SSTable records are not strictly key-sorted"));
             }
             if layout.push(scan - record_offset, stride, legacy) {
-                if index.get(sparse_position) != Some(&(record.key.clone(), record_offset)) {
+                if index.get(sparse_position).is_none_or(|(key, offset)| {
+                    key.as_slice() != record.key || *offset != record_offset
+                }) {
                     return Err(invalid("SSTable sparse index does not match its records"));
                 }
                 sparse_position += 1;
             }
-            if !may_contain(&bloom, bloom_hashes, &record.key) {
+            if !may_contain(&bloom, bloom_hashes, record.key) {
                 return Err(invalid("SSTable Bloom filter has a false negative"));
             }
-            previous_key = Some(record.key);
+            previous_key.clear();
+            previous_key.extend_from_slice(record.key);
             max_sequence = max_sequence.max(record.sequence);
         }
         if scan != index_offset || sparse_position != index.len() {
@@ -377,7 +378,7 @@ impl Sstable {
             max_sequence,
             size_bytes: length,
             entry_count,
-            last_key: previous_key,
+            last_key: (!previous_key.is_empty()).then_some(previous_key),
             index,
             bloom,
             bloom_hashes,

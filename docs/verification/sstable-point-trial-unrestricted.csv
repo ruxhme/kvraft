@@ -1,0 +1,5 @@
+sample,build,role,verified_reads,forwarded_reads,reads_per_second,read_p95_us,read_p99_us,read_max_us,verify_p99_us
+1,baseline,follower,300000,300000,8264.46,2133,3025,28191,1728
+2,candidate,follower,300000,300000,8183.53,2155,3057,29423,1778
+3,candidate,follower,300000,300000,8236.55,2117,2959,43519,1710
+4,baseline,follower,300000,300000,8388.56,2121,2995,26287,1731

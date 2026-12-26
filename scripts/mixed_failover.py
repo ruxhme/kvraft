@@ -165,6 +165,7 @@ async def run_mixed(directory, options, ports, initial_leader, elected, start, k
     failures = []
     workers = [Worker(i + 1, options.value_bytes) for i in range(options.workers)]
     active_writes = 0
+    first_replacement_ack = None
 
     def router(wire):
         async def route(payload):
@@ -223,13 +224,17 @@ async def run_mixed(directory, options, ports, initial_leader, elected, start, k
                     finally:
                         active_writes -= 1
                     ack_by_node[node] += 1
+                    if first_replacement_ack is not None:
+                        replacement, acknowledgement = first_replacement_ack
+                        if node == replacement and not acknowledgement.done():
+                            acknowledgement.set_result(time.monotonic())
                 counters[kind] += 1
                 counters["retried_operations"] += int(attempts > 0)
                 latencies[kind].append(time.monotonic() - began)
                 due = max(due + interval, time.monotonic())
 
     async def faults():
-        nonlocal leader
+        nonlocal leader, first_replacement_ack
         for ordinal in range(1, options.rounds + 1):
             due = measured_start + options.seconds * ordinal / (options.rounds + 1)
             await asyncio.sleep(max(0, due - time.monotonic()))
@@ -244,8 +249,11 @@ async def run_mixed(directory, options, ports, initial_leader, elected, start, k
             acks_before = ack_by_node.copy()
             began = time.monotonic()
             await kill(old)
-            leader = await elected(survivors)
+            replacement = await elected(survivors)
             election_ms = 1000 * (time.monotonic() - began)
+            acknowledgement = asyncio.get_running_loop().create_future()
+            first_replacement_ack = replacement, acknowledgement
+            leader = replacement
             # Require writes on the replacement with the original leader still down.
             minimum = min(600, max(3, options.rate * 3))
             write_deadline = min(time.monotonic() + 20, end)
@@ -254,12 +262,15 @@ async def run_mixed(directory, options, ports, initial_leader, elected, start, k
                     raise RuntimeError("replacement leader did not acknowledge enough writes during outage")
                 await asyncio.sleep(0.02)
             acks = ack_by_node[leader] - acks_before[leader]
+            first_write_ms = 1000 * (acknowledgement.result() - began)
+            first_replacement_ack = None
             checkpoint = max(worker.last[1] for worker in workers if worker.last)
             await start(old)
             await elected(nodes, applied=checkpoint, expected=leader)
             healed = await status(old)
             event = dict(round=ordinal, killed_leader=old, elected_leader=leader,
                          in_flight_mutations=in_flight, election_ms=round(election_ms, 2),
+                         first_write_ms=round(first_write_ms, 2),
                          writes_while_down=acks, recovered_applied=int(healed["applied"]),
                          recovered_snapshot=int(healed["snapshot_index"]),
                          elapsed_s=round(time.monotonic() - measured_start, 2))

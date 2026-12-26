@@ -17,9 +17,10 @@ TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu")
 TREE_EXTENSIONS = {
     "src": {".rs"},
     "tests": {".rs"},
+    "examples": {".rs"},
     "scripts": {".py", ".sh"},
     "docs": {".md", ".png", ".csv", ".json"},
-    "benchmarks": {".java"},
+    "benchmarks": {".java", ".patch"},
 }
 
 
