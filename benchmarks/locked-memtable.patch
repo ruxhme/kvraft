@@ -1,0 +1,99 @@
+--- a/src/storage/store.rs
++++ b/src/storage/store.rs
+@@ -2,7 +2,6 @@
+ use super::sstable::{Sstable, SstableRangeIter, discover, range_buffer_bytes, sync_directory};
+ use super::wal_io::{Mode as WalMode, Writer as WalWriter};
+ use crate::directory_lock::DirectoryLock;
+-use crossbeam_skiplist::SkipMap;
+ use std::cmp::Reverse;
+ use std::collections::{BTreeMap, BinaryHeap};
+ use std::fs::{self, File, OpenOptions};
+@@ -179,14 +178,14 @@
+ }
+
+ struct MemTable {
+-    entries: SkipMap<Vec<u8>, Record>,
++    entries: RwLock<BTreeMap<Vec<u8>, Record>>,
+     bytes: AtomicUsize,
+ }
+
+ impl MemTable {
+     fn new() -> Self {
+         Self {
+-            entries: SkipMap::new(),
++            entries: RwLock::new(BTreeMap::new()),
+             bytes: AtomicUsize::new(0),
+         }
+     }
+@@ -198,9 +197,13 @@
+
+     fn insert_reserved(&self, record: Record) {
+         let key = record.key.clone();
+-        let sequence = record.sequence;
+-        self.entries
+-            .compare_insert(key, record, |current| current.sequence < sequence);
++        let mut entries = self.entries.write().unwrap();
++        if entries
++            .get(&key)
++            .is_none_or(|current| current.sequence < record.sequence)
++        {
++            entries.insert(key, record);
++        }
+     }
+
+     fn try_reserve(&self, size: usize, limit: usize) -> bool {
+@@ -240,14 +243,18 @@
+
+     fn get(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+         self.entries
++            .read()
++            .unwrap()
+             .get(key)
+-            .map(|entry| entry.value().value.clone())
++            .map(|record| record.value.clone())
+     }
+
+     fn snapshot(&self) -> Vec<(Vec<u8>, Record)> {
+         self.entries
++            .read()
++            .unwrap()
+             .iter()
+-            .map(|entry| (entry.key().clone(), entry.value().clone()))
++            .map(|(key, record)| (key.clone(), record.clone()))
+             .collect()
+     }
+
+@@ -256,22 +263,20 @@
+         start_inclusive: &[u8],
+         end_exclusive: Option<&[u8]>,
+     ) -> Vec<(Vec<u8>, Record)> {
+-        match end_exclusive {
+-            Some(end) => self
+-                .entries
+-                .range(start_inclusive.to_vec()..end.to_vec())
+-                .map(|entry| (entry.key().clone(), entry.value().clone()))
+-                .collect(),
+-            None => self
+-                .entries
+-                .range(start_inclusive.to_vec()..)
+-                .map(|entry| (entry.key().clone(), entry.value().clone()))
+-                .collect(),
+-        }
++        use std::ops::Bound::{Excluded, Included, Unbounded};
++
++        let start = Included(start_inclusive);
++        let end = end_exclusive.map_or(Unbounded, Excluded);
++        self.entries
++            .read()
++            .unwrap()
++            .range::<[u8], _>((start, end))
++            .map(|(key, record)| (key.clone(), record.clone()))
++            .collect()
+     }
+
+     fn is_empty(&self) -> bool {
+-        self.entries.is_empty()
++        self.entries.read().unwrap().is_empty()
+     }
+
+     fn bytes(&self) -> usize {

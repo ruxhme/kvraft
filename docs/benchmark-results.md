@@ -562,3 +562,88 @@ Run the same comparison on Linux with the io_uring feature and a JDK installed:
 
     cargo build --release --features uring --locked
     python3 scripts/bench-ycsb-wal.py target/linux-ycsb-wal
+
+### SSTable validation and large-value read comparison
+
+The first candidate combined reusable SSTable validation buffers with a larger point-read buffer. A matched Linux ARM64 comparison used three local replicas with io_uring, 12 YCSB Workload C clients, and 512 values of 64 KiB. Both builds ran on the same guest and JVM. Each series followed baseline, candidate, candidate, baseline order. The unrestricted series measured 300,000 reads per sample, and the 3,000-reads/s target series measured 60,000 per sample. All 1,440,000 reads were forwarded through the follower and verified their values.
+
+| Mode | v0.1.0 mean reads/s | Point-buffer trial mean reads/s | v0.1.0 mean read p99 | Point-buffer trial mean read p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Unrestricted | 8,327 | 8,210 | 3.010 ms | 3.008 ms |
+| Target 3,000/s | 2,998 | 2,999 | 2.094 ms | 2.308 ms |
+
+At the fixed target the trial's mean read p95 dropped from 0.955 ms to 0.747 ms, while its mean read p99 increased. The candidate kept reusable buffers for table validation and dropped the wider point-read buffer. [Unrestricted trial samples](verification/sstable-point-trial-unrestricted.csv) · [Fixed-target trial samples](verification/sstable-point-trial-fixed-rate.csv)
+
+The storage-only probe measured the retained validation change on an Apple M2 with macOS 27.3. Both builds used the same warm 32 MiB SSTable, with 512 values of 64 KiB. Each build ran three samples of 120 opens, 96,000 single-worker GETs, and 240,000 GETs across 12 workers. The probe compared returned values with the fixture and timed only the open calls in the open samples. [Storage probe samples](verification/sstable-read-local.csv)
+
+| Measurement | v0.1.0 median (range) | Reusable validation buffers median (range) |
+| --- | ---: | ---: |
+| 120 opens | 1.408 s (1.387–1.448 s) | 1.255 s (1.161–1.319 s) |
+| Single-worker GETs | 61,183/s (59,980–61,634/s) | 57,745/s (56,198–60,545/s) |
+| 12-worker GETs | 200,934/s (194,894–216,062/s) | 197,986/s (176,790–214,777/s) |
+
+The median open time dropped 10.9%. The candidate recorded lower median GET throughput at both worker counts, with overlapping ranges.
+
+The retained candidate repeated the same Linux comparison against the published `v0.1.0` binary. All 1,440,000 measured reads were forwarded and verified. Each replica stayed in term 1 at commit and applied index 513, with stable flush and compaction counts and zero rejected client or peer connections.
+
+| Mode | v0.1.0 mean reads/s | Retained candidate mean reads/s | v0.1.0 mean read p99 | Retained candidate mean read p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Unrestricted | 8,468 | 8,880 | 3.069 ms | 2.667 ms |
+| Target 3,000/s | 2,998 | 2,999 | 1.767 ms | 2.088 ms |
+
+At the fixed target, the per-run read p99 spans overlapped at 1.566–1.967 ms for `v0.1.0` and 1.698–2.477 ms for the candidate. The read phase starts after table construction and compaction finish. The cluster samples show mixed tail-latency results under steady load, while the storage probe measures the direct effect on reopening a table. [Unrestricted samples](verification/sstable-validation-unrestricted.csv) · [Unrestricted settings](verification/sstable-validation-unrestricted-settings.json) · [Fixed-target samples](verification/sstable-validation-fixed-rate.csv) · [Fixed-target settings](verification/sstable-validation-fixed-rate-settings.json)
+
+### Candidate Linux mixed-workload recovery
+
+The retained build passed all 63 release tests on macOS and on Linux ARM64 with io_uring. In the Linux three-node guest it also completed 31,527 mixed operations in 180 seconds at a target of 180 ops/s. Eight clients exercised 192 keys with 64 KiB values. Each of the five leader crashes occurred while a mutation was in flight.
+
+The surviving nodes agreed on a leader in 792–971 ms. The replacement first acknowledged a write in 836–1,027 ms from the kill request, including election detection and client routing. It acknowledged at least 541 mutations before the killed replica restarted. GET, PUT, and DELETE p99 across the entire workload were 16.40, 40.33, and 39.01 ms. These include retries. After the final recovery and again after a full cluster restart, every replica agreed with the expected state. Each pass checked 576 point reads, including 117 expected misses, and 24 scans. All eight replayed mutations returned their original commit indices. [Mixed-workload report](verification/sstable-validation-linux-mixed.json)
+
+### Linux WAL and MemTable comparison
+
+The candidate and a control build used the same Linux ARM64 guest, release profile, Raft journal, and LSM settings. The control changes only the MemTable implementation to an `RwLock<BTreeMap>` and passed all 17 storage integration tests with the io_uring WAL. Each of the eight fresh three-node clusters loaded 4,096 keys with 1,000-byte values and ran YCSB Workload A with 12 clients, a 6,000-operation warm-up, and 120,000 measured operations. The four configurations ran in one order and again in reverse order. All 960,000 measured operations succeeded, including 479,517 verified reads. All samples stayed in term 1, the replicas agreed on the commit and applied indices, and the commit index advances matched the successful update counts. [Control patch](../benchmarks/locked-memtable.patch) · [Run commands](operations.md#comparing-wal-and-memtable-choices) · [Samples](verification/linux-wal-memtable.csv) · [Settings and binary digests](verification/linux-wal-memtable-settings.json)
+
+| MemTable | WAL | Mean ops/s | Mean read p99 | Mean update p99 |
+| --- | --- | ---: | ---: | ---: |
+| Locked BTreeMap | Blocking | 7,189 | 4.991 ms | 10.515 ms |
+| Locked BTreeMap | io_uring | 9,121 | 2.525 ms | 6.289 ms |
+| SkipMap | Blocking | 8,486 | 3.100 ms | 6.961 ms |
+| SkipMap | io_uring | 7,437 | 4.407 ms | 9.931 ms |
+
+Compared with the locked map and blocking WAL, SkipMap with io_uring averaged 3.4% higher throughput with overlapping per-run throughput ranges. Its mean read and update p99 were lower by 0.584 ms each. The locked map with io_uring had the highest throughput and lowest p99s in this run. Each configuration has two samples on one host, and swapping the maps changes both the data structure and its synchronization.
+
+![Throughput and p99 latency for both MemTables with both WAL backends](benchmark-linux-wal-memtable.png)
+
+### Directory ownership, snapshot budget, and idle compaction follow-up
+
+The macOS storage probe compared the hardening build with `dc6ac32` on the same warm SSTable containing 512 values of 64 KiB. Three samples per build measured 120 opens, 96,000 single-worker GETs, and 240,000 GETs across 12 workers. All tested values matched the fixture. The open and 12-worker throughput ranges overlapped. [Storage probe samples](verification/hardening-storage-probe.csv) · [Settings and probe digests](verification/hardening-storage-probe-settings.json)
+
+| Measurement | `dc6ac32` median | Hardening build median |
+| --- | ---: | ---: |
+| 120 opens | 1.230 s | 1.218 s |
+| Single-worker GETs | 55,815/s | 58,644/s |
+| 12-worker GETs | 183,303/s | 197,991/s |
+
+The Linux comparison ran the two builds in baseline, hardening, hardening, baseline order. Each sample used three fresh loopback replicas with the io_uring WAL, 12 YCSB Workload C clients, and 512 values of 64 KiB. The unrestricted samples measured 300,000 reads after 24,000 warm-up reads. The fixed-rate samples measured 60,000 after 6,000 warm-up reads. All 1,440,000 requests were forwarded through a follower and verified their values. Every cluster stayed in term 1 at applied and commit index 513. [Unrestricted samples](verification/hardening-read-unrestricted.csv) · [Unrestricted settings](verification/hardening-read-unrestricted-settings.json) · [Fixed-rate samples](verification/hardening-read-fixed-rate.csv) · [Fixed-rate settings](verification/hardening-read-fixed-rate-settings.json)
+
+| Mode | `dc6ac32` mean reads/s | `8102db8` mean reads/s | `dc6ac32` mean read p99 | `8102db8` mean read p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Unrestricted | 8,604 | 8,607 | 2.746 ms | 2.710 ms |
+| Target 3,000/s | 2,990 | 2,999 | 1.253 ms | 1.335 ms |
+
+Unrestricted throughput differed by less than 0.1%. At the fixed target, the hardening build's mean of per-run p99s rose by 0.082 ms, with overlapping per-run ranges.
+
+The three-node Linux io_uring build also completed 31,632 mixed 64 KiB operations in 180.01 seconds through five leader crashes. A replacement acknowledged its first write 758–976 ms after each kill request. Each replacement acknowledged at least 540 mutations while the old leader was down. GET, PUT, and DELETE p99, including retries, were 16.06 ms, 34.89 ms, and 36.62 ms. Every replica matched the expected state after healing and after a full restart. Each check verified 576 point reads, including 129 expected misses, 24 scans, and eight client replays at their original commit indices. [Mixed recovery report](verification/hardening-linux-mixed.json)
+
+All 68 release tests passed on macOS with the blocking WAL and on Linux ARM64 with each WAL backend. Both platforms passed eight live partition rounds, and the replacement-leader demo reported the configured WAL on every restarted replica. The GitHub Actions matrix includes a dedicated io_uring configuration and its failover report check. [CI workflow](../.github/workflows/ci.yml)
+
+The four-way Linux WAL and MemTable comparison repeated the same Workload A setup on `8102db8`. The locked BTreeMap control passed all 18 storage integration tests with io_uring. Each of the eight fresh-cluster samples completed 120,000 operations. Across the samples, all 960,000 operations succeeded, including 480,527 verified reads, and the committed index advanced by exactly the successful update count in each sample. [Samples](verification/hardening-wal-memtable.csv) · [Settings and build digests](verification/hardening-wal-memtable-settings.json)
+
+| MemTable | WAL | Mean ops/s | Mean read p99 | Mean update p99 |
+| --- | --- | ---: | ---: | ---: |
+| Locked BTreeMap | Blocking | 8,637 | 2.837 ms | 6.769 ms |
+| Locked BTreeMap | io_uring | 8,791 | 2.766 ms | 6.337 ms |
+| SkipMap | Blocking | 9,107 | 2.463 ms | 6.233 ms |
+| SkipMap | io_uring | 8,771 | 2.727 ms | 6.285 ms |
+
+SkipMap with the blocking WAL led by mean throughput in this rerun. The earlier run favored the locked BTreeMap with io_uring. The ranking is sensitive to the run and should be read alongside the per-sample values.

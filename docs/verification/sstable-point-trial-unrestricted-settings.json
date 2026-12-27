@@ -1,0 +1,16 @@
+{
+  "platform": "Linux-6.8.0-155-generic-aarch64-with-glibc2.39",
+  "role": "follower",
+  "wal_backend": "io_uring",
+  "records": 512,
+  "value_bytes": 65536,
+  "workers": 12,
+  "operations_per_sample": 300000,
+  "warmup": 24000,
+  "target": 0,
+  "binary_sha256": {
+    "baseline": "8e4196c8f0d8d7c6612e289ccd3dea0e9385b1a1617698b49728d94672e09946",
+    "candidate": "3310b8164a72343bb2055642daeb02956f01aa0dd921e1ef20315d3756fae47b"
+  },
+  "java": "Picked up JAVA_TOOL_OPTIONS: -Xms512m -Xmx512m\nopenjdk version \"21.0.13.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS)\nOpenJDK 64-Bit Server VM Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS, mixed mode, sharing)"
+}

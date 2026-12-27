@@ -1,6 +1,7 @@
 use super::codec::{MAX_RECORD_BYTES, Record, crc32, invalid, read_record};
 use super::sstable::{Sstable, SstableRangeIter, discover, range_buffer_bytes, sync_directory};
 use super::wal_io::{Mode as WalMode, Writer as WalWriter};
+use crate::directory_lock::DirectoryLock;
 use crossbeam_skiplist::SkipMap;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -8,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST_TABLES: usize = 100_000;
 const GROUP_COMMIT_WINDOW: Duration = Duration::from_micros(200);
 const MAX_GROUP_RECORDS: usize = 64;
+const COMPACTION_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
 pub struct StoreOptions {
@@ -71,6 +73,16 @@ struct State {
     flush_error: Option<String>,
     compaction_error: Option<String>,
     maintenance: MaintenanceStats,
+}
+
+impl State {
+    fn allocate_table_id(&mut self) -> io::Result<u64> {
+        let id = self.next_table_id;
+        self.next_table_id = id
+            .checked_add(1)
+            .ok_or_else(|| invalid("SSTable ID exhausted"))?;
+        Ok(id)
+    }
 }
 
 // All readers share one index per manifest generation. An old reader keeps
@@ -282,6 +294,11 @@ struct FlushTask {
     wal_paths: Vec<PathBuf>,
 }
 
+enum MaintenanceRequest {
+    Flush(FlushTask),
+    RecheckCompaction,
+}
+
 enum ScanSource<'a> {
     Table(SstableRangeIter<'a>),
     MemTable(std::vec::IntoIter<(Vec<u8>, Record)>),
@@ -311,9 +328,24 @@ pub struct Store {
     sequence: Arc<AtomicU64>,
     compaction: Arc<Mutex<()>>,
     options: StoreOptions,
-    flush_sender: Sender<FlushTask>,
+    maintenance_sender: Sender<MaintenanceRequest>,
     wal_sender: Sender<WalRequest>,
     flush_gate: Arc<FlushGate>,
+    // Drop this after the senders so the last clone can join both workers.
+    _workers: Arc<StoreWorkers>,
+}
+
+struct StoreWorkers {
+    threads: Vec<thread::JoinHandle<()>>,
+    _directory_lock: DirectoryLock,
+}
+
+impl Drop for StoreWorkers {
+    fn drop(&mut self) {
+        for worker in self.threads.drain(..) {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct WalState {
@@ -344,7 +376,10 @@ impl Store {
             ));
         }
         let directory = directory.as_ref().to_path_buf();
-        fs::create_dir_all(&directory)?;
+        let mut workers = StoreWorkers {
+            threads: Vec::new(),
+            _directory_lock: DirectoryLock::acquire(&directory)?,
+        };
         let manifest_tmp = directory.join("MANIFEST.tmp");
         if manifest_tmp.exists() {
             fs::remove_file(&manifest_tmp)?;
@@ -455,13 +490,15 @@ impl Store {
             mutex: Mutex::new(()),
             changed: Condvar::new(),
         });
-        let (flush_sender, flush_receiver) = mpsc::channel();
+        let (maintenance_sender, maintenance_receiver) = mpsc::channel();
         let (wal_sender, wal_receiver) = mpsc::channel();
         let (wal_ready, started) = mpsc::sync_channel(0);
         let writer_wal = Arc::clone(&wal);
-        thread::Builder::new()
-            .name("wal-writer".to_owned())
-            .spawn(move || wal_worker(wal_receiver, writer_wal, mode, wal_ready))?;
+        workers.threads.push(
+            thread::Builder::new()
+                .name("wal-writer".to_owned())
+                .spawn(move || wal_worker(wal_receiver, writer_wal, mode, wal_ready))?,
+        );
         started
             .recv()
             .map_err(|_| io::Error::other("WAL worker stopped during initialization"))??;
@@ -471,19 +508,21 @@ impl Store {
         let worker_state = Arc::clone(&state);
         let worker_directory = Arc::new(directory.clone());
         let worker_gate = Arc::clone(&gate);
-        thread::Builder::new()
-            .name("lsm-flusher".to_owned())
-            .spawn(move || {
-                flush_worker(
-                    flush_receiver,
-                    worker_state,
-                    worker_directory,
-                    options,
-                    worker_gate,
-                    worker_compaction,
-                    worker_wal,
-                )
-            })?;
+        workers.threads.push(
+            thread::Builder::new()
+                .name("lsm-flusher".to_owned())
+                .spawn(move || {
+                    flush_worker(
+                        maintenance_receiver,
+                        worker_state,
+                        worker_directory,
+                        options,
+                        worker_gate,
+                        worker_compaction,
+                        worker_wal,
+                    )
+                })?,
+        );
         let store = Self {
             directory: Arc::new(directory),
             state,
@@ -492,9 +531,10 @@ impl Store {
             sequence,
             compaction,
             options,
-            flush_sender,
+            maintenance_sender,
             wal_sender,
             flush_gate: gate,
+            _workers: Arc::new(workers),
         };
         Ok(store)
     }
@@ -1012,6 +1052,10 @@ impl Store {
         let result = self.compact_locked(&mut state);
         if let Err(error) = &result {
             state.compaction_error = Some(error.to_string());
+        } else {
+            let _ = self
+                .maintenance_sender
+                .send(MaintenanceRequest::RecheckCompaction);
         }
         result
     }
@@ -1084,7 +1128,7 @@ impl Store {
             .collect::<Vec<_>>();
         let table = Arc::new(Sstable::create(
             &self.directory,
-            state.next_table_id,
+            state.allocate_table_id()?,
             1,
             &records,
         )?);
@@ -1143,7 +1187,6 @@ impl Store {
 
         let old_tables =
             std::mem::replace(&mut state.tables, TableSet::new(vec![Arc::clone(&table)]));
-        state.next_table_id = state.next_table_id.saturating_add(1);
         state.persisted_sequence = checkpoint;
         state.memtable = Arc::new(MemTable::new());
         state.immutables.clear();
@@ -1187,6 +1230,9 @@ impl Store {
         }
         let mut wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
         wal.segments = retained;
+        let _ = self
+            .maintenance_sender
+            .send(MaintenanceRequest::RecheckCompaction);
         Ok(())
     }
 
@@ -1267,6 +1313,7 @@ impl Store {
             if state.memtable.is_empty() {
                 return Ok(());
             }
+            let table_id = state.allocate_table_id()?;
             let mut wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(error) = &wal.write_error {
                 return Err(io::Error::other(format!(
@@ -1303,8 +1350,6 @@ impl Store {
             state.memtable = Arc::new(MemTable::new());
             let immutable_id = state.next_immutable_id;
             state.next_immutable_id = state.next_immutable_id.saturating_add(1);
-            let table_id = state.next_table_id;
-            state.next_table_id = state.next_table_id.saturating_add(1);
             let wal_paths = std::mem::take(&mut wal.segments);
             drop(wal);
             state.immutables.push(ImmutableMemtable {
@@ -1323,7 +1368,10 @@ impl Store {
         };
 
         self.flush_gate.pending.store(true, Ordering::Release);
-        if let Err(error) = self.flush_sender.send(task) {
+        if let Err(error) = self
+            .maintenance_sender
+            .send(MaintenanceRequest::Flush(task))
+        {
             let _guard = self
                 .flush_gate
                 .mutex
@@ -1361,13 +1409,9 @@ impl Store {
         let selected = &current_tables.files;
         let started = Instant::now();
         let level = selected.iter().map(|t| t.level).max().unwrap_or(1).max(1);
-        let outputs = merge_tables(
-            &self.directory,
-            selected,
-            level,
-            false,
-            &mut state.next_table_id,
-        )?;
+        let outputs = merge_tables(&self.directory, selected, level, false, || {
+            state.allocate_table_id()
+        })?;
         publish_compaction(state, &self.directory, selected, outputs, started)
     }
 }
@@ -1456,7 +1500,7 @@ fn merge_tables<'a>(
     selected: &[Arc<Sstable>],
     output_level: u32,
     keep_tombstones: bool,
-    next_id: &mut u64,
+    mut allocate_table_id: impl FnMut() -> io::Result<u64>,
 ) -> io::Result<CompactionOutputs<'a>> {
     // Cursors release their file locks between records, including during output sync.
     let buffer_limit = range_buffer_bytes(selected.len());
@@ -1472,10 +1516,7 @@ fn merge_tables<'a>(
     let mut batch = Vec::new();
     let mut bytes = 0usize;
     let mut write_batch = |entries: &mut Vec<(Vec<u8>, Record)>| -> io::Result<()> {
-        let id = *next_id;
-        *next_id = id
-            .checked_add(1)
-            .ok_or_else(|| invalid("SSTable ID exhausted"))?;
+        let id = allocate_table_id()?;
         outputs
             .paths
             .push(Sstable::path(directory, id, output_level));
@@ -1559,7 +1600,7 @@ fn elapsed_micros(started: Instant) -> u64 {
 }
 
 fn flush_worker(
-    receiver: Receiver<FlushTask>,
+    receiver: Receiver<MaintenanceRequest>,
     state: Arc<RwLock<State>>,
     directory: Arc<PathBuf>,
     options: StoreOptions,
@@ -1567,16 +1608,39 @@ fn flush_worker(
     compaction: Arc<Mutex<()>>,
     wal: Arc<Mutex<WalState>>,
 ) {
-    while let Ok(task) = receiver.recv() {
+    loop {
+        let request = match receiver.try_recv() {
+            Ok(request) => request,
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {
+                let work = compact_background(&state, &directory, options, &compaction, false);
+                match work {
+                    Ok(true) => continue,
+                    Ok(false) => match receiver.recv() {
+                        Ok(request) => request,
+                        Err(_) => break,
+                    },
+                    Err(error) => {
+                        record_compaction_error(&state, error);
+                        match receiver.recv_timeout(COMPACTION_RETRY_DELAY) {
+                            Ok(request) => request,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+            }
+        };
+        let MaintenanceRequest::Flush(task) = request else {
+            continue;
+        };
         let flush_result = flush_snapshot(&task, &state, &directory, &wal);
         match flush_result {
             Ok(()) => {
-                if let Err(error) = compact_background(&state, &directory, options, &compaction) {
-                    eprintln!("background compaction failed: {error}");
-                    state
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .compaction_error = Some(error.to_string());
+                if let Err(error) =
+                    compact_background(&state, &directory, options, &compaction, true)
+                {
+                    record_compaction_error(&state, error);
                 }
             }
             Err(error) => {
@@ -1594,6 +1658,14 @@ fn flush_worker(
         gate.pending.store(false, Ordering::Release);
         gate.changed.notify_all();
     }
+}
+
+fn record_compaction_error(state: &RwLock<State>, error: io::Error) {
+    eprintln!("background compaction failed: {error}");
+    state
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .compaction_error = Some(error.to_string());
 }
 
 fn wal_worker(
@@ -1816,27 +1888,33 @@ fn compact_background(
     directory: &Path,
     options: StoreOptions,
     compaction: &Mutex<()>,
-) -> io::Result<()> {
+    after_flush: bool,
+) -> io::Result<bool> {
     let _compaction = compaction.lock().unwrap_or_else(|p| p.into_inner());
-    // Bound the work charged to one flush to one L0 merge and one promotion.
-    // Replan after publishing L0 so newly written L1 files participate.
     let flush_plan = {
         let current = state.read().unwrap_or_else(|p| p.into_inner());
         let l0_count = current.tables.files.iter().filter(|t| t.level == 0).count();
         (l0_count >= options.compact_after_tables)
             .then(|| CompactionPlan::select(&current.tables.files, 1, |t| t.level == 0))
     };
+    let merged_l0 = flush_plan.is_some();
     if let Some(plan) = flush_plan {
         execute_background_merge(state, directory, plan)?;
+        if !after_flush {
+            return Ok(true);
+        }
     }
+    // A flush can trigger one L0 merge and one promotion. When there are no
+    // more flushes queued, perform one job at a time and recheck the queue.
     let promotion = {
         let current = state.read().unwrap_or_else(|p| p.into_inner());
         CompactionPlan::promotion(&current.tables.files)
     };
     if let Some(plan) = promotion {
         execute_background_merge(state, directory, plan)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(merged_l0)
 }
 
 fn execute_background_merge(
@@ -1844,23 +1922,23 @@ fn execute_background_merge(
     directory: &Path,
     plan: CompactionPlan,
 ) -> io::Result<()> {
-    // The flush gate excludes new L0 allocations and the compaction lock
-    // excludes manual compaction and snapshot replacement.
-    let mut next_id = state
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .next_table_id;
     let started = Instant::now();
     let outputs = merge_tables(
         directory,
         &plan.inputs,
         plan.output_level,
         plan.keep_tombstones,
-        &mut next_id,
-    );
+        || {
+            // A flush can reserve an L0 ID while this merge runs. Both paths
+            // allocate under the same state lock, which is released before I/O.
+            state
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .allocate_table_id()
+        },
+    )?;
     let mut current = state.write().unwrap_or_else(|p| p.into_inner());
-    current.next_table_id = next_id;
-    publish_compaction(&mut current, directory, &plan.inputs, outputs?, started)
+    publish_compaction(&mut current, directory, &plan.inputs, outputs, started)
 }
 
 fn read_manifest(directory: &Path) -> io::Result<(Vec<Sstable>, u64)> {
@@ -2198,6 +2276,93 @@ mod manifest_recovery_tests {
     }
 
     #[test]
+    fn reopened_store_drains_compaction_debt_without_another_flush() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("kvraft-idle-compaction-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        let value = vec![17; 16 * 1024 * 1024];
+        for id in 1..=4u64 {
+            let key = id.to_be_bytes().to_vec();
+            let record = Record {
+                sequence: id,
+                key: key.clone(),
+                value: Some(value.clone()),
+            };
+            Sstable::create(&path, id, 1, &[(key, record)])?;
+        }
+
+        let store = Store::open(&path, StoreOptions::default())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stats = store.stats()?;
+            assert!(!stats.compaction_failed);
+            assert_eq!(stats.maintenance.flush_count, 0);
+            if stats.maintenance.compaction_count == 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "idle compaction did not drain the backlog"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(store);
+
+        let (tables, _) = read_manifest(&path)?;
+        assert_eq!(tables.iter().filter(|table| table.level == 2).count(), 2);
+        assert!(
+            tables
+                .iter()
+                .filter(|table| table.level == 1)
+                .map(|table| table.size_bytes)
+                .sum::<u64>()
+                <= level_budget(1)
+        );
+        drop(tables);
+        let reopened = Store::open(&path, StoreOptions::default())?;
+        for id in 1..=4u64 {
+            assert_eq!(
+                reopened.get(&id.to_be_bytes())?.as_deref(),
+                Some(value.as_slice())
+            );
+        }
+        drop(reopened);
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_with_an_oversized_snapshot_wakes_the_idle_compactor() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("kvraft-snapshot-compaction-{}", std::process::id()));
+        let store = Store::open(&path, StoreOptions::default())?;
+        store.replace_with_snapshot(&[(b"large".to_vec(), vec![23; 41 * 1024 * 1024])])?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stats = store.stats()?;
+            assert!(!stats.compaction_failed);
+            assert_eq!(stats.maintenance.flush_count, 0);
+            if stats.maintenance.compaction_count == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "snapshot installation did not wake compaction"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(store);
+
+        let (tables, _) = read_manifest(&path)?;
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].level, 2);
+        drop(tables);
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn indexed_reads_keep_overlapping_versions_and_scan_boundaries() -> io::Result<()> {
         let path = std::env::temp_dir().join(format!("kvraft-table-index-{}", std::process::id()));
         fs::create_dir(&path)?;
@@ -2291,6 +2456,7 @@ mod manifest_recovery_tests {
                 Sstable::create(&directory, id, level, &entries)?;
             }
             let store = Store::open(&directory, StoreOptions::default())?;
+            let _compaction = store.compaction.lock().unwrap();
             let plan = {
                 let mut state = store.state.write().unwrap();
                 // Exercise normal byte-based selection without writing 400 MiB.

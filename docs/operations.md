@@ -1,5 +1,9 @@
 # Local operations
 
+## Data directory ownership
+
+Give each node its own `--data-dir`. The node locks that directory and its `kv` store before recovery. The local CLI also locks the store, including for `get` and `stats`, because it opens the WAL for recovery and writing. Use the network client while a node is running. An existing `LOCK` file is normal. The operating system releases its lock when the owner shuts down or exits.
+
 ## Three-node demo
 
 Build the binary and start all three local nodes:
@@ -184,7 +188,7 @@ On Linux, run the harness inside a private network namespace to test TCP retrans
 
 Each client owns a separate 24-key range. The workload targets a 50/40/10 split across GET, PUT, and DELETE. PUTs generate distinct values. Each client sends one mutation at a time and retries a lost or redirected mutation with the same client ID, sequence, and payload. Every successful GET is checked against that client’s acknowledged state. The fault driver kills the current leader during an in-flight mutation, waits for the surviving majority to resume writes, and restarts the killed node on its persisted data. The run verifies every key and scans each range on all replicas after healing and after restarting all processes. It checks that replaying the last mutation for each client still returns its original index.
 
-Use a new path for `--output-dir` to keep process logs, node data, and the JSON report. The report includes complete-operation latency with retries, per-fault election and recovery evidence, and post-restart checks. The test uses the production wire protocol over loopback and measures one controlled failure mode with an available majority.
+Use a new path for `--output-dir` to keep process logs, node data, and the JSON report. The report includes complete-operation latency with retries, per-fault election and recovery evidence, and post-restart checks. The `first_write_ms` field measures from the kill request to the first client write acknowledged by the replacement after routing resumes. The test uses the production wire protocol over loopback and measures one controlled failure mode with an available majority.
 
 ## YCSB Workloads A, B, C and E
 
@@ -207,3 +211,33 @@ On Apple Silicon, run [macmon](https://github.com/vladkens/macmon/tree/v0.12.2) 
     python3 scripts/ycsb-frequency-windows.py ycsb.log macmon.jsonl --timezone Asia/Kolkata > frequency-windows.csv
 
 Load the 512 records with the same field length first. Use the benchmark host’s time zone when analyzing elsewhere. The alignment script verifies the read and value-verification totals, weights one-second samples by their overlap with each five-second YCSB window, and excludes partial or under-sampled windows. An optional host CSV adds the macOS thermal state and other process CPU time by timestamp.
+
+## Comparing 64 KiB reads across builds
+
+Use two release executables and an empty output path on a host with Python and a JDK. The runner starts four fresh loopback clusters in baseline, candidate, candidate, baseline order. Each cluster loads 512 values of 64 KiB, waits for the initial compactions, and verifies every point read. It checks the measured replica role and forwarding counts, the WAL backend, and stable Raft and maintenance counters. The workload can target a leader or a follower, with unrestricted throughput or a specified YCSB target.
+
+    python3 scripts/bench-ycsb-read.py target/read-comparison \
+      --baseline /path/to/baseline/kvraft --candidate target/release/kvraft \
+      --role follower --backend blocking
+
+Set `--target 3000 --operations 60000 --warmup 6000` to run the same comparison at a fixed target rate. The report records a binary digest per build, workload settings, per-replica status, verified read totals, and read and verification latency.
+
+The storage-only probe compares reopening and point reads on a single 32 MiB SSTable. Build both source revisions with the same probe and use a new directory for `seed`. The subsequent runs reopen that same immutable dataset and verify values.
+
+    cargo build --release --locked --example sstable-read-probe
+    target/release/examples/sstable-read-probe target/sstable-probe-fixture seed
+    target/release/examples/sstable-read-probe target/sstable-probe-fixture open 120
+    target/release/examples/sstable-read-probe target/sstable-probe-fixture 12 240000
+
+## Comparing WAL and MemTable choices
+
+On Linux, use a second checkout of the same commit to build the locked MemTable control. The benchmark patch replaces the concurrent SkipMap with an `RwLock<BTreeMap>` while keeping the MemTable byte budget, WAL, Raft, and dataset configuration the same.
+
+    git worktree add --detach ../kvraft-locked HEAD
+    git -C ../kvraft-locked apply benchmarks/locked-memtable.patch
+    cargo build --release --locked --features uring
+    cargo build --release --locked --features uring --manifest-path ../kvraft-locked/Cargo.toml
+    python3 scripts/bench-ycsb-wal.py target/wal-memtable-comparison \
+      --locked-memtable ../kvraft-locked/target/release/kvraft
+
+With the control supplied, the runner tests both binaries with both WAL backends. It starts a fresh cluster for each sample and repeats the first sequence in reverse order. The CSV includes throughput, read and update p99, and the MemTable and WAL used in each run. The settings record both binary digests.

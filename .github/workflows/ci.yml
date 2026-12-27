@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release-tests:
-    name: ${{ matrix.runner }} / Rust ${{ matrix.rust }}
+    name: ${{ matrix.runner }} / Rust ${{ matrix.rust }} / ${{ matrix.wal }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
@@ -19,10 +19,15 @@ jobs:
         include:
           - runner: ubuntu-24.04
             rust: '1.88.0'
+            wal: blocking
+          - runner: ubuntu-24.04
+            rust: '1.88.0'
+            wal: io_uring
           - runner: macos-15
             rust: '1.96.0'
+            wal: blocking
     env:
-      KVRAFT_WAL_BACKEND: blocking
+      KVRAFT_WAL_BACKEND: ${{ matrix.wal }}
       RUST_TOOLCHAIN: ${{ matrix.rust }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -41,4 +46,15 @@ jobs:
       - name: Build release
         run: cargo +"$RUST_TOOLCHAIN" build --release --all-features --locked
       - name: Live failover demo
-        run: ./scripts/demo.sh
+        run: |
+          ./scripts/demo.sh --output-dir "$RUNNER_TEMP/kvraft-demo"
+          python3 - "$RUNNER_TEMP/kvraft-demo/summary.json" <<'PY'
+          import json
+          import os
+          import sys
+          with open(sys.argv[1]) as file:
+              nodes = json.load(file)["final_nodes"]
+          expected = os.environ["KVRAFT_WAL_BACKEND"]
+          if len(nodes) != 3 or any(node["wal_backend"] != expected for node in nodes.values()):
+              sys.exit(f"expected all three replicas to report WAL backend {expected}")
+          PY

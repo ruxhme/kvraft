@@ -1,0 +1,11 @@
+{
+  "baseline_commit": "dc6ac32",
+  "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
+  "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)",
+  "records": 512,
+  "value_bytes": 65536,
+  "probe_sha256": {
+    "baseline": "99db968d4585467ab6eacca0ab81d0aaf316d5fbee9e8d492df32f14accf6e25",
+    "candidate": "7bc05cef1fb4f29b93ba0a4236a1bbea3544c1a401f7bc4e0f65e0c27896e9c7"
+  }
+}
