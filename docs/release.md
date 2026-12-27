@@ -4,7 +4,7 @@ This release hardens data-directory ownership, snapshot creation, and compaction
 
 ## Changes since v0.1.0
 
-- Raft nodes and the local store acquire exclusive data-directory locks before recovery. A competing open fails before it can modify the first owner's files. The lock is released after shutdown or process exit.
+- Raft nodes and the local store acquire exclusive data-directory locks before recovery. A competing open fails before it can modify the first owner's files. On normal shutdown, the owner explicitly releases the lock so a briefly inherited file descriptor cannot delay reopening.
 - Snapshot creation budgets the encoded rows during collection, reserving space for the header, membership, client sessions, and checksum within the 256 MiB serialized limit.
 - The compaction worker drains pending work while idle. It rechecks the queue between jobs and wakes after snapshot replacement or manual compaction.
 - SSTable open reuses frame and key buffers during checksum and index validation.
@@ -24,7 +24,7 @@ The demo creates fresh state on dynamically assigned loopback ports. It reports 
 
 ## Release validation
 
-The hardening build passed all 68 release tests on macOS and on Linux with both WAL backends. The Linux io_uring recovery run completed 31,632 mixed 64 KiB operations through five leader crashes. All three replicas matched the expected state after a full restart, and the eight sequenced retries returned their original commit indices. The paired YCSB runs verified 1.44 million large-value reads, and the four-way WAL and MemTable benchmark completed 960,000 operations. [Benchmark results](benchmark-results.md#directory-ownership-snapshot-budget-and-idle-compaction-follow-up) · [Linux recovery report](verification/hardening-linux-mixed.json)
+The release suite includes regressions for competing owners and reopening while a duplicate descriptor is still open. The Linux io_uring hardening benchmark completed 31,632 mixed 64 KiB operations through five leader crashes. All three replicas matched the expected state after a full restart, and the eight sequenced retries returned their original commit indices. The paired YCSB runs verified 1.44 million large-value reads, and the four-way WAL and MemTable benchmark completed 960,000 operations. [Benchmark results](benchmark-results.md#directory-ownership-snapshot-budget-and-idle-compaction-follow-up) · [Linux recovery report](verification/hardening-linux-mixed.json)
 
 ## Verify and reproduce
 
