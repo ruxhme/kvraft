@@ -52,6 +52,33 @@ fn wal_path(directory: &Path) -> PathBuf {
 }
 
 #[test]
+fn second_store_open_cannot_overwrite_the_active_wal() -> io::Result<()> {
+    let directory = TempDir::new();
+    let store = Store::open(directory.path(), options())?;
+    assert_eq!(store.put(b"a", b"one")?, 1);
+    let owner = store.clone();
+    drop(store);
+
+    let staged_manifest = directory.path().join("MANIFEST.tmp");
+    fs::write(&staged_manifest, b"owned by the first store")?;
+    let error = Store::open(directory.path(), options())
+        .err()
+        .expect("a second writable store must be rejected");
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs::read(staged_manifest)?, b"owned by the first store");
+    drop(owner);
+
+    let recovered = Store::open(directory.path(), options())?;
+    assert_eq!(recovered.get(b"a")?.as_deref(), Some(b"one".as_slice()));
+    assert_eq!(recovered.put(b"b", b"two")?, 2);
+    drop(recovered);
+    let reopened = Store::open(directory.path(), options())?;
+    assert_eq!(reopened.get(b"a")?.as_deref(), Some(b"one".as_slice()));
+    assert_eq!(reopened.get(b"b")?.as_deref(), Some(b"two".as_slice()));
+    Ok(())
+}
+
+#[test]
 fn compaction_preserves_disjoint_files_and_removes_deleted_ranges() -> io::Result<()> {
     let directory = TempDir::new();
     let opts = StoreOptions {

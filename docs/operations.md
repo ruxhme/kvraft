@@ -1,5 +1,9 @@
 # Local operations
 
+## Data directory ownership
+
+Give each node its own `--data-dir`. The node locks that directory and its `kv` store before recovery. The local CLI also locks the store, including for `get` and `stats`, because it opens the WAL for recovery and writing. Use the network client while a node is running. An existing `LOCK` file is normal. The operating system releases its lock when the owner shuts down or exits.
+
 ## Three-node demo
 
 Build the binary and start all three local nodes:

@@ -1,6 +1,6 @@
 # Architecture review
 
-This maps the storage, consensus, and evaluation requirements in the original design brief to the implementation and release evidence.
+This maps sections 4.1–4.3 of the original four-page Project 3 design brief to the implementation and release evidence. The core storage, consensus, and evaluation components are implemented. The review also records the deployment assumptions and the remaining reliability work.
 
 | Original requirement | Implementation and verification |
 | --- | --- |
@@ -13,10 +13,18 @@ This maps the storage, consensus, and evaluation requirements in the original de
 | Membership changes and lagging-replica recovery | Registered learners catch up before a joint configuration enters the log. Both voter majorities must agree during the joint phase. The release tests exercise loss of either majority and rejoin through snapshot installation. [Membership operations](operations.md#changing-raft-voters) · [Cluster tests](../tests/raft_cluster.rs) |
 | Client request deduplication | Sequenced mutations retain the last accepted sequence and commit index for each client. The mixed failover harness replays the last mutation for every worker after leader crashes and after a full restart. [Raft retry semantics](architecture.md#raft-state-and-protocol) · [Sustained failover](benchmark-results.md#sustained-64-kib-mixed-workload-through-leader-crashes) |
 | Integrated YCSB and simulated failures | Workloads A, B, C, and E use the pinned 0.17.0 client. The live harness exercises partitions and lost replies. A sustained mixed workload verifies the acknowledged state after repeated leader exits and a full restart. [YCSB commands](operations.md#ycsb-workloads-a-b-c-and-e) · [Sustained failover](benchmark-results.md#sustained-64-kib-mixed-workload-through-leader-crashes) |
-| Build and release pipeline | Hosted CI runs release tests and a live failover demo on Linux and macOS. The release contains a source archive, both native ARM64 archives, and SHA-256 checksums. [GitHub release and CI](release.md#github-release-and-ci) |
+| Build and release pipeline | The workflow defines release tests and a live failover demo for Linux with either WAL backend and for macOS with the blocking WAL. The published release contains a source archive, both native ARM64 archives, and SHA-256 checksums. [CI workflow](../.github/workflows/ci.yml) · [GitHub release](release.md#github-release-and-ci) |
 
-## Release boundaries
+## Differences from the brief
 
-The design brief described eBPF compaction offload as exploratory. The release implements background compaction in userspace. The io_uring evaluation compares two WAL implementations on the same build and reports the measured direction of each change. Default reads go through the leader. Opt-in follower reads obtain a fresh read index from the leader and wait for local application.
+- **Compaction scheduling (4.1).** The worker checks for compaction after opening a store and after each MemTable flush. Snapshot replacement and manual compaction wake the worker. During idle periods, it processes additional jobs until levels meet their configured budgets. Queued flushes have priority between idle jobs. The brief presents eBPF offload as exploratory. Compaction runs in userspace. [Storage engine](architecture.md#storage-engine)
+- **Read routing (4.2).** Default reads go through the leader as specified. Opt-in follower reads obtain a fresh read index from the leader and wait for local application. [Read paths](architecture.md#request-path)
+- **Performance evidence (4.3).** The four-way YCSB comparison graphs throughput and p99 for both WAL backends and both MemTable implementations. SkipMap with io_uring averaged 3.4% higher throughput than a locked BTreeMap with the blocking WAL, with overlapping per-run ranges. The locked BTreeMap with io_uring led this workload. [Matched YCSB results](benchmark-results.md#linux-wal-and-memtable-comparison)
 
-The validated faults are software partitions, process exits, and restart. Hardware power loss and geographically distributed deployments remain outside the measured release scope. The durability model assumes the filesystem honors its sync and rename guarantees. [Durability and consistency assumptions](architecture.md#durability-and-consistency)
+## Reliability follow-up
+
+- **Directory ownership.** The CLI and storage library acquire an operating-system lock before recovery or cleanup. The last store handle waits for its workers to shut down before releasing the lock. Regression tests cover contention between handles, contention between node processes, and reopening after termination. [Directory ownership](operations.md#data-directory-ownership) · [Storage tests](../tests/storage.rs) · [Cluster tests](../tests/raft_cluster.rs)
+- **Snapshot memory.** The snapshot builder reserves space for its header, configuration, sessions, and checksum before collecting rows. The encoder allocates the exact encoded length for a successful snapshot. The 256 MiB cap applies to the serialized state. Collection and encoding still hold separate buffers. [Snapshot limits](architecture.md#raft-state-and-protocol)
+- **Ring-backed CI.** The Linux matrix runs the release suite with each backend selected. The demo checks the backend reported by all three replicas after restart. [CI workflow](../.github/workflows/ci.yml)
+
+The project has exercised software partitions, packet loss, process exits, and full restart on loopback. Multi-host failover and hardware power-loss tests remain open. The durability model assumes the filesystem honors sync and atomic rename. [Durability and consistency assumptions](architecture.md#durability-and-consistency)

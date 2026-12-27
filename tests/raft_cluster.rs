@@ -940,6 +940,58 @@ fn leader_failure_elects_a_replacement_with_committed_data() -> io::Result<()> {
 }
 
 #[test]
+fn second_node_cannot_recover_a_running_nodes_directory() -> io::Result<()> {
+    let directory = TempDir::new()?;
+    let (address, reservation) = reserve_listener()?;
+    let addresses = [address];
+    let mut children = ChildNodes(vec![spawn_with_listeners(
+        &mut node_command(1, &addresses, &directory.0),
+        (address, Some(reservation)),
+        None,
+    )?]);
+    wait_for_leader(&addresses, None).expect("test node did not elect itself");
+    let key = b"existing".to_vec();
+    let value = b"durable".to_vec();
+    assert!(matches!(
+        client(address, ClientRequest::Put(key.clone(), value.clone()))?,
+        ClientResult::Ok(_)
+    ));
+
+    let staging = directory.0.join("node-1/raft.snapshot.installing");
+    fs::write(&staging, b"in-progress snapshot")?;
+    let (other_address, other_listener) = reserve_listener()?;
+    children.0.push(spawn_with_listeners(
+        node_command(1, &[other_address], &directory.0).stderr(Stdio::piped()),
+        (other_address, Some(other_listener)),
+        None,
+    )?);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while children.0[1].try_wait()?.is_none() {
+        assert!(Instant::now() < deadline, "the second node kept running");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let rejected = children.0.pop().unwrap().wait_with_output()?;
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("data directory is already in use"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&staging)?, b"in-progress snapshot");
+
+    children.0[0].kill()?;
+    children.0[0].wait()?;
+    children.0[0] = spawn_node(1, &addresses, &directory.0)?;
+    wait_for_leader(&addresses, None).expect("test node could not reopen its directory");
+    assert!(!staging.exists());
+    assert_eq!(
+        client(address, ClientRequest::Get(key))?,
+        ClientResult::Value(Some(value))
+    );
+    Ok(())
+}
+
+#[test]
 fn vote_persistence_failure_disables_node_until_restart() -> io::Result<()> {
     let directory = TempDir::new()?;
     let (address, reservation) = reserve_listener()?;

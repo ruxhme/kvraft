@@ -1,3 +1,4 @@
+use crate::directory_lock::DirectoryLock;
 use crate::protocol::{
     ClientRequest, ClientResult, MAX_FRAME_BYTES, Message, RequestListener, read_frame,
     read_frame_for_listener, write_frame,
@@ -420,6 +421,41 @@ fn encode_snapshot(
     )
 }
 
+fn snapshot_row_budget(
+    byte_limit: usize,
+    sessions: &Sessions,
+    membership: Option<&Membership>,
+) -> io::Result<usize> {
+    let session_bytes = if membership.is_some() || !sessions.is_empty() {
+        8 + sessions.len() * SESSION_BYTES
+    } else {
+        0
+    };
+    let membership_bytes = membership.map_or(0, |config| {
+        12 + configuration_size(&config.voters, config.outgoing.as_ref())
+    });
+    byte_limit
+        .checked_sub(MIN_SNAPSHOT_BYTES + session_bytes + membership_bytes)
+        .ok_or_else(snapshot_size_error)
+}
+
+fn snapshot_size_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "Raft snapshot exceeds the configured size limit",
+    )
+}
+
+fn collect_snapshot_rows(
+    store: &Store,
+    sessions: &Sessions,
+    membership: Option<&Membership>,
+    byte_limit: usize,
+) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let row_budget = snapshot_row_budget(byte_limit, sessions, membership)?;
+    store.scan_with_budget(b"", None, MAX_SNAPSHOT_ENTRIES + 1, row_budget)
+}
+
 fn encode_snapshot_with_sessions(
     last_included_index: u64,
     last_included_term: u64,
@@ -449,16 +485,18 @@ fn encode_snapshot_with_sessions(
             "Raft snapshot configuration index is outside its committed prefix",
         ));
     }
-    let mut bytes = Vec::new();
+    let row_budget = snapshot_row_budget(MAX_SNAPSHOT_BYTES, sessions, membership)?;
+    let remaining = entries
+        .iter()
+        .try_fold(row_budget, |remaining, (key, value)| {
+            remaining
+                .checked_sub(8 + key.len() + value.len())
+                .ok_or_else(snapshot_size_error)
+        })?;
+    // Reserve the encoded size once. Both it and the collected rows are bounded
+    // by the snapshot limit, without growing the output buffer geometrically.
+    let mut bytes = Vec::with_capacity(MAX_SNAPSHOT_BYTES - remaining);
     let include_sessions = membership.is_some() || !sessions.is_empty();
-    let session_section_bytes = if !include_sessions {
-        0
-    } else {
-        8 + sessions.len() * SESSION_BYTES
-    };
-    let membership_section_bytes = membership.map_or(0, |config| {
-        12 + configuration_size(&config.voters, config.outgoing.as_ref())
-    });
     bytes.extend_from_slice(if membership.is_some() {
         MEMBERSHIP_SNAPSHOT_MAGIC
     } else if sessions.is_empty() {
@@ -497,16 +535,6 @@ fn encode_snapshot_with_sessions(
         bytes.extend_from_slice(key);
         bytes.extend_from_slice(&value_len.to_be_bytes());
         bytes.extend_from_slice(value);
-        if bytes
-            .len()
-            .saturating_add(session_section_bytes + membership_section_bytes + 4)
-            > MAX_SNAPSHOT_BYTES
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "Raft snapshot exceeds the configured size limit",
-            ));
-        }
         previous_key = Some(key);
     }
     if let Some(config) = membership {
@@ -1212,6 +1240,7 @@ pub struct RaftNode {
     incoming_snapshot: Mutex<Option<IncomingSnapshot>>,
     client_pool: ConnectionPool,
     peer_pool: Option<ConnectionPool>,
+    _directory_lock: DirectoryLock,
 }
 
 impl RaftNode {
@@ -1321,7 +1350,7 @@ impl RaftNode {
             ));
         }
         let (listener, peer_listener) = open_listeners(&config.listen, peer_listen.as_deref())?;
-        fs::create_dir_all(&config.data_dir)?;
+        let directory_lock = DirectoryLock::acquire(&config.data_dir)?;
         let implicit_voters =
             || Voters::new(config.peers.keys().copied().chain([config.id]).collect());
         if let Some(voters) = &supplied
@@ -1443,6 +1472,7 @@ impl RaftNode {
             incoming_snapshot: Mutex::new(None),
             client_pool: ConnectionPool::new(connection_workers),
             peer_pool: peer_workers.map(ConnectionPool::new),
+            _directory_lock: directory_lock,
         });
         let listener_kind = if peer_listener.is_some() {
             RequestListener::Client
@@ -4117,10 +4147,13 @@ impl RaftNode {
             (index, included_term, core.membership_at(index))
         };
 
-        let entries = match self
-            .store
-            .scan(b"", None, MAX_SNAPSHOT_ENTRIES.saturating_add(1))
-        {
+        let snapshot_membership = (membership.index != 0).then_some(&membership);
+        let entries = match collect_snapshot_rows(
+            &self.store,
+            sessions,
+            snapshot_membership,
+            MAX_SNAPSHOT_BYTES,
+        ) {
             Ok(entries) => entries,
             Err(error) => {
                 eprintln!(
@@ -4136,7 +4169,7 @@ impl RaftNode {
             included_term,
             entries,
             sessions,
-            (membership.index != 0).then_some(&membership),
+            snapshot_membership,
         ) {
             Ok(snapshot) => snapshot,
             Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
@@ -5170,6 +5203,49 @@ mod applied_checkpoint_tests {
     }
 
     #[test]
+    fn snapshot_collection_reserves_bytes_for_metadata_and_stops_at_the_limit() -> io::Result<()> {
+        let directory = test_directory("snapshot-collection-budget")?;
+        let store = Store::open(&directory, StoreOptions::default())?;
+        store.put(b"a", b"flushed")?;
+        store.put(b"old", b"deleted")?;
+        store.flush()?;
+        store.delete(b"old")?;
+        store.put(b"b", b"active")?;
+
+        let sessions = BTreeMap::from([(
+            7,
+            Session {
+                sequence: 1,
+                index: 8,
+                digest: [42; 32],
+            },
+        )]);
+        let membership = Membership::stable(8, Voters::new(vec![1, 2, 3])?);
+        let expected = vec![
+            (b"a".to_vec(), b"flushed".to_vec()),
+            (b"b".to_vec(), b"active".to_vec()),
+        ];
+        let snapshot =
+            encode_snapshot_with_sessions(8, 2, expected.clone(), &sessions, Some(&membership))?;
+        assert_eq!(
+            collect_snapshot_rows(&store, &sessions, Some(&membership), snapshot.bytes.len())?,
+            expected
+        );
+        let error = collect_snapshot_rows(
+            &store,
+            &sessions,
+            Some(&membership),
+            snapshot.bytes.len() - 1,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeds its byte limit"));
+
+        drop(store);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn client_session_snapshot_rejects_invalid_metadata() -> io::Result<()> {
         let sessions = BTreeMap::from([(
             1,
@@ -5307,6 +5383,7 @@ mod applied_checkpoint_tests {
             pre_vote: false,
             read_index_sender: None,
             data_dir: directory.clone(),
+            _directory_lock: DirectoryLock::acquire(&directory)?,
             store,
             persistence: Mutex::new(persistence),
             core: Mutex::new(Core {
@@ -5389,6 +5466,7 @@ mod applied_checkpoint_tests {
             pre_vote: false,
             read_index_sender: None,
             data_dir: directory.clone(),
+            _directory_lock: DirectoryLock::acquire(&directory)?,
             store,
             persistence: Mutex::new(persistence),
             core: Mutex::new(Core {
@@ -5551,6 +5629,7 @@ mod applied_checkpoint_tests {
             pre_vote: false,
             read_index_sender: None,
             data_dir: leader_directory.clone(),
+            _directory_lock: DirectoryLock::acquire(&leader_directory)?,
             store: leader_store,
             persistence: Mutex::new(leader_persistence),
             core: Mutex::new(Core {
@@ -5602,6 +5681,7 @@ mod applied_checkpoint_tests {
             pre_vote: false,
             read_index_sender: None,
             data_dir: follower_directory.clone(),
+            _directory_lock: DirectoryLock::acquire(&follower_directory)?,
             store: follower_store,
             persistence: Mutex::new(follower_persistence),
             core: Mutex::new(Core {
@@ -5743,6 +5823,7 @@ mod applied_checkpoint_tests {
             pre_vote: false,
             read_index_sender: None,
             data_dir: directory.clone(),
+            _directory_lock: DirectoryLock::acquire(&directory)?,
             store,
             persistence: Mutex::new(persistence),
             core: Mutex::new(Core {
@@ -5853,6 +5934,7 @@ mod applied_checkpoint_tests {
             pre_vote: false,
             read_index_sender: None,
             data_dir: directory.clone(),
+            _directory_lock: DirectoryLock::acquire(&directory)?,
             store,
             persistence: Mutex::new(persistence),
             core: Mutex::new(Core {

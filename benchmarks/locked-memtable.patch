@@ -1,14 +1,14 @@
 --- a/src/storage/store.rs
 +++ b/src/storage/store.rs
-@@ -1,7 +1,6 @@
- use super::codec::{MAX_RECORD_BYTES, Record, crc32, invalid, read_record};
+@@ -2,7 +2,6 @@
  use super::sstable::{Sstable, SstableRangeIter, discover, range_buffer_bytes, sync_directory};
  use super::wal_io::{Mode as WalMode, Writer as WalWriter};
+ use crate::directory_lock::DirectoryLock;
 -use crossbeam_skiplist::SkipMap;
  use std::cmp::Reverse;
  use std::collections::{BTreeMap, BinaryHeap};
  use std::fs::{self, File, OpenOptions};
-@@ -167,14 +166,14 @@
+@@ -179,14 +178,14 @@
  }
 
  struct MemTable {
@@ -25,7 +25,7 @@
              bytes: AtomicUsize::new(0),
          }
      }
-@@ -186,9 +185,13 @@
+@@ -198,9 +197,13 @@
 
      fn insert_reserved(&self, record: Record) {
          let key = record.key.clone();
@@ -42,7 +42,7 @@
      }
 
      fn try_reserve(&self, size: usize, limit: usize) -> bool {
-@@ -228,14 +231,18 @@
+@@ -240,14 +243,18 @@
 
      fn get(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
          self.entries
@@ -63,7 +63,7 @@
              .collect()
      }
 
-@@ -244,22 +251,20 @@
+@@ -256,22 +263,20 @@
          start_inclusive: &[u8],
          end_exclusive: Option<&[u8]>,
      ) -> Vec<(Vec<u8>, Record)> {

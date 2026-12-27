@@ -36,4 +36,4 @@ The demo and benchmarks run on loopback. The deployment described in this releas
 
 ## GitHub release and CI
 
-The public `v0.1.0` release contains the source archive, both native archives, and `SHA256SUMS`. The first GitHub Actions run passed the release tests and failover demo on Linux x86-64 and macOS ARM64. CI builds the Linux io_uring feature and runs with the blocking WAL. The Linux ARM64 report records a separate verification run with the ring selected. [GitHub release](https://github.com/ruxhme/kvraft/releases/tag/v0.1.0) · [First CI run](https://github.com/ruxhme/kvraft/actions/runs/50350048044)
+The public `v0.1.0` release contains the source archive, both native archives, and `SHA256SUMS`. The first GitHub Actions run passed the release tests and failover demo on Linux x86-64 and macOS ARM64 with the blocking WAL. The updated workflow defines a separate Linux io_uring test and failover job. [GitHub release](https://github.com/ruxhme/kvraft/releases/tag/v0.1.0) · [First CI run](https://github.com/ruxhme/kvraft/actions/runs/50350048044) · [Current workflow](../.github/workflows/ci.yml)
