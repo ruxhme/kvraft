@@ -613,3 +613,37 @@ The candidate and a control build used the same Linux ARM64 guest, release profi
 Compared with the locked map and blocking WAL, SkipMap with io_uring averaged 3.4% higher throughput with overlapping per-run throughput ranges. Its mean read and update p99 were lower by 0.584 ms each. The locked map with io_uring had the highest throughput and lowest p99s in this run. Each configuration has two samples on one host, and swapping the maps changes both the data structure and its synchronization.
 
 ![Throughput and p99 latency for both MemTables with both WAL backends](benchmark-linux-wal-memtable.png)
+
+### Directory ownership, snapshot budget, and idle compaction follow-up
+
+The macOS storage probe compared the hardening build with `dc6ac32` on the same warm SSTable containing 512 values of 64 KiB. Three samples per build measured 120 opens, 96,000 single-worker GETs, and 240,000 GETs across 12 workers. All tested values matched the fixture. The open and 12-worker throughput ranges overlapped. [Storage probe samples](verification/hardening-storage-probe.csv) · [Settings and probe digests](verification/hardening-storage-probe-settings.json)
+
+| Measurement | `dc6ac32` median | Hardening build median |
+| --- | ---: | ---: |
+| 120 opens | 1.230 s | 1.218 s |
+| Single-worker GETs | 55,815/s | 58,644/s |
+| 12-worker GETs | 183,303/s | 197,991/s |
+
+The Linux comparison ran the two builds in baseline, hardening, hardening, baseline order. Each sample used three fresh loopback replicas with the io_uring WAL, 12 YCSB Workload C clients, and 512 values of 64 KiB. The unrestricted samples measured 300,000 reads after 24,000 warm-up reads. The fixed-rate samples measured 60,000 after 6,000 warm-up reads. All 1,440,000 requests were forwarded through a follower and verified their values. Every cluster stayed in term 1 at applied and commit index 513. [Unrestricted samples](verification/hardening-read-unrestricted.csv) · [Unrestricted settings](verification/hardening-read-unrestricted-settings.json) · [Fixed-rate samples](verification/hardening-read-fixed-rate.csv) · [Fixed-rate settings](verification/hardening-read-fixed-rate-settings.json)
+
+| Mode | `dc6ac32` mean reads/s | `8102db8` mean reads/s | `dc6ac32` mean read p99 | `8102db8` mean read p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Unrestricted | 8,604 | 8,607 | 2.746 ms | 2.710 ms |
+| Target 3,000/s | 2,990 | 2,999 | 1.253 ms | 1.335 ms |
+
+Unrestricted throughput differed by less than 0.1%. At the fixed target, the hardening build's mean of per-run p99s rose by 0.082 ms, with overlapping per-run ranges.
+
+The three-node Linux io_uring build also completed 31,632 mixed 64 KiB operations in 180.01 seconds through five leader crashes. A replacement acknowledged its first write 758–976 ms after each kill request. Each replacement acknowledged at least 540 mutations while the old leader was down. GET, PUT, and DELETE p99, including retries, were 16.06 ms, 34.89 ms, and 36.62 ms. Every replica matched the expected state after healing and after a full restart. Each check verified 576 point reads, including 129 expected misses, 24 scans, and eight client replays at their original commit indices. [Mixed recovery report](verification/hardening-linux-mixed.json)
+
+All 68 release tests passed on macOS with the blocking WAL and on Linux ARM64 with each WAL backend. Both platforms passed eight live partition rounds, and the replacement-leader demo reported the configured WAL on every restarted replica. The GitHub Actions matrix includes a dedicated io_uring configuration and its failover report check. [CI workflow](../.github/workflows/ci.yml)
+
+The four-way Linux WAL and MemTable comparison repeated the same Workload A setup on `8102db8`. The locked BTreeMap control passed all 18 storage integration tests with io_uring. Each of the eight fresh-cluster samples completed 120,000 operations. Across the samples, all 960,000 operations succeeded, including 480,527 verified reads, and the committed index advanced by exactly the successful update count in each sample. [Samples](verification/hardening-wal-memtable.csv) · [Settings and build digests](verification/hardening-wal-memtable-settings.json)
+
+| MemTable | WAL | Mean ops/s | Mean read p99 | Mean update p99 |
+| --- | --- | ---: | ---: | ---: |
+| Locked BTreeMap | Blocking | 8,637 | 2.837 ms | 6.769 ms |
+| Locked BTreeMap | io_uring | 8,791 | 2.766 ms | 6.337 ms |
+| SkipMap | Blocking | 9,107 | 2.463 ms | 6.233 ms |
+| SkipMap | io_uring | 8,771 | 2.727 ms | 6.285 ms |
+
+SkipMap with the blocking WAL led by mean throughput in this rerun. The earlier run favored the locked BTreeMap with io_uring. The ranking is sensitive to the run and should be read alongside the per-sample values.

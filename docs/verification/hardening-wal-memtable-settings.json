@@ -1,0 +1,11 @@
+{
+  "platform": "Linux-6.8.0-155-generic-aarch64-with-glibc2.39",
+  "binary_sha256": "cfab5fa674d69a933a57e40d3f6b9fdefa5c487e324c8c6f3c4c634316c68a08",
+  "operations": 120000,
+  "records": 4096,
+  "workers": 12,
+  "value_bytes": 1000,
+  "warmup": 6000,
+  "java": "Picked up JAVA_TOOL_OPTIONS: -Xms512m -Xmx512m\nopenjdk version \"21.0.13.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS)\nOpenJDK 64-Bit Server VM Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS, mixed mode, sharing)",
+  "locked_memtable_binary_sha256": "82f01ed2285e4a47d4668cc1a75b65b2e2a039d869cca8b9463e608384bdb908"
+}
