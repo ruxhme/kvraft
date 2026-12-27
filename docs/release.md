@@ -1,6 +1,16 @@
-# p3-kvraft v0.1.0
+# kvraft v0.1.1
 
-This portfolio release runs a three-node Raft-replicated key-value store with a checksummed LSM engine, leveled compaction, per-level SSTable indexing, and crash recovery. It includes leader and follower quorum reads, live voter changes through joint consensus, snapshots, and sequenced write retries.
+This release hardens data-directory ownership, snapshot creation, and compaction in kvraft, a Rust key-value store with Raft replication and a checksummed LSM engine.
+
+## Changes since v0.1.0
+
+- Raft nodes and the local store acquire exclusive data-directory locks before recovery. A competing open fails before it can modify the first owner's files. The lock is released after shutdown or process exit.
+- Snapshot creation budgets the encoded rows during collection, reserving space for the header, membership, client sessions, and checksum within the 256 MiB serialized limit.
+- The compaction worker drains pending work while idle. It rechecks the queue between jobs and wakes after snapshot replacement or manual compaction.
+- SSTable open reuses frame and key buffers during checksum and index validation.
+- Hosted Linux CI runs the release suite with both WAL backends and verifies the configured backend on all three replicas in the failover demo.
+
+Stop each running node before replacing its executable. Give each node its own data directory and use the network client while the node is running. An existing `LOCK` file is normal. [Operations guide](operations.md#data-directory-ownership)
 
 ## Run the demo from an archive
 
@@ -10,11 +20,11 @@ The release includes a source archive and ARM64 executable archives for macOS an
 
 For the source archive, build first with `cargo build --release --locked`. In the executable archives the demo discovers `bin/kvraft` automatically. Set `KVRAFT_BIN` to use another executable. On the Linux executable build, set `KVRAFT_WAL_BACKEND=io_uring` to run the demo with io_uring on a kernel that permits rings.
 
-The demo creates fresh state on dynamically assigned loopback ports. It publishes one event with the killed and elected leaders and the number of writes acknowledged while the old leader was down. It then verifies point reads, bounded scans, and retry indices after healing and after a full restart. It cleans up the temporary cluster on exit. Pass `--output-dir path/to/new-directory` to keep the state, node logs, and summary.
+The demo creates fresh state on dynamically assigned loopback ports. It reports the election and the time to the first acknowledged write after the crash. It verifies point reads, bounded scans, and retry indices after healing and after a full restart. Pass `--output-dir path/to/new-directory` to keep the state, node logs, and summary.
 
 ## Release validation
 
-The Apple M2 run completed 75,388 mixed 64 KiB operations in six minutes through eight leader crashes. Linux ARM64 with io_uring completed 8,163 operations through three leader crashes in a shorter run. After a full restart, both clusters verified 192 keys on all three replicas and replayed all eight client sessions with their original commit indices. [Full measurements](benchmark-results.md#sustained-64-kib-mixed-workload-through-leader-crashes)
+The hardening build passed all 68 release tests on macOS and on Linux with both WAL backends. The Linux io_uring recovery run completed 31,632 mixed 64 KiB operations through five leader crashes. All three replicas matched the expected state after a full restart, and the eight sequenced retries returned their original commit indices. The paired YCSB runs verified 1.44 million large-value reads, and the four-way WAL and MemTable benchmark completed 960,000 operations. [Benchmark results](benchmark-results.md#directory-ownership-snapshot-budget-and-idle-compaction-follow-up) · [Linux recovery report](verification/hardening-linux-mixed.json)
 
 ## Verify and reproduce
 
@@ -24,16 +34,17 @@ Compare each archive’s SHA-256 with `SHA256SUMS` in the release directory.
 
 On Linux, the equivalent command is `sha256sum -c SHA256SUMS`. Native archives include the Rust dependency license files under `licenses/`.
 
-The measured reports and build provenance ship with the source and both native archives. [macOS report](verification/macos-arm64-mixed.json) · [Linux report](verification/linux-arm64-mixed.json) · [Build provenance](verification/build-provenance.json) The [operations guide](operations.md#sustained-mixed-workload-through-failover) gives the full workload command. See the [architecture notes](architecture.md#durability-and-consistency) for guarantees and assumptions and the [benchmark report](benchmark-results.md) for measurement results.
+The archives include `verification/v0.1.1-build-provenance.json` with the source commit, toolchain versions, and native binary SHA-256 digests. The operations guide gives the full workload command and the architecture notes describe the durability assumptions. [Sustained failover command](operations.md#sustained-mixed-workload-through-failover) · [Durability and consistency](architecture.md#durability-and-consistency)
 
 The package generator reads the version from Cargo, selects project source and documentation files, and accepts native executables that have already been validated.
 
-    python3 scripts/package-release.py target/github-release \
+    python3 scripts/package-release.py target/github-release-v0.1.1 \
       --binary aarch64-apple-darwin=target/release-validation/kvraft-macos-arm64 \
-      --binary aarch64-unknown-linux-gnu=target/release-validation/kvraft-linux-arm64
+      --binary aarch64-unknown-linux-gnu=target/release-validation/kvraft-linux-arm64 \
+      --evidence target/release-validation/v0.1.1-build-provenance.json
 
 The demo and benchmarks run on loopback. The deployment described in this release assumes a trusted network, a stable peer-address registry, and filesystems that honor the documented sync and rename semantics.
 
 ## GitHub release and CI
 
-The public `v0.1.0` release contains the source archive, both native archives, and `SHA256SUMS`. The first GitHub Actions run passed the release tests and failover demo on Linux x86-64 and macOS ARM64 with the blocking WAL. The updated workflow defines a separate Linux io_uring test and failover job. [GitHub release](https://github.com/ruxhme/kvraft/releases/tag/v0.1.0) · [First CI run](https://github.com/ruxhme/kvraft/actions/runs/50350048044) · [Current workflow](../.github/workflows/ci.yml)
+The GitHub release contains the source archive, both native ARM64 archives, and `SHA256SUMS`. The CI matrix covers Linux with blocking and io_uring WAL I/O and macOS with the blocking WAL. [GitHub release](https://github.com/ruxhme/kvraft/releases/tag/v0.1.1) · [CI workflow](../.github/workflows/ci.yml)
