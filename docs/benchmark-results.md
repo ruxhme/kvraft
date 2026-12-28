@@ -647,3 +647,18 @@ The four-way Linux WAL and MemTable comparison repeated the same Workload A setu
 | SkipMap | io_uring | 8,771 | 2.727 ms | 6.285 ms |
 
 SkipMap with the blocking WAL led by mean throughput in this rerun. The earlier run favored the locked BTreeMap with io_uring. The ranking is sensitive to the run and should be read alongside the per-sample values.
+
+### v0.1.1 failover across Linux VMs
+
+The released ARM64 executable at `df2b70c` ran on three Ubuntu 24.04 guests with Linux 6.8.0-147, one vCPU, 1 GiB of RAM, and an ext4 virtual disk per guest. Raft traffic used the guests' private network. The verifier ran on the Mac and reached each client port over a separate forwarded endpoint. The three guests shared the same physical Mac and storage. All replicas reported the io_uring WAL backend. [Lima private guest network](https://lima-vm.io/docs/config/network/user-v2/) · [Run command and controller contract](operations.md#run-on-separate-hosts)
+
+Each run used fresh data and measured 180 seconds with eight clients, a 180 operations/s target, and 64 KiB PUT values. Faults occurred during in-flight mutations. First write is measured from the fault request to the first client write acknowledged by the replacement leader.
+
+| Leader fault | Faults | Completed operations | Operations/s | First write after fault |
+| --- | ---: | ---: | ---: | ---: |
+| Process SIGKILL | 5 | 31,599 | 175.56 | 961–1,045 ms |
+| Forced VM shutdown | 3 | 31,574 | 175.41 | 1,612–1,709 ms |
+
+Each replacement acknowledged at least 540 writes while the original leader was down. In the forced VM run the original leader booted from the same virtual disk and rejoined with a different Linux boot ID after each fault. The last boot logs from both affected guests recorded ext4 journal recovery. Each verification pass checked 576 point reads, 24 scans, and eight replayed mutations at their original commit indices. Those checks passed in both runs after healing and again after restarting all replica processes. [Process failover report](verification/v0.1.1-linux-vm-process-failover.json) · [VM failover report with boot IDs](verification/v0.1.1-linux-vm-guest-failover.json)
+
+Failover across independent physical hosts and durability under physical loss of power remain open validation items.

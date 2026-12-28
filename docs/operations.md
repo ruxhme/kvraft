@@ -190,6 +190,20 @@ Each client owns a separate 24-key range. The workload targets a 50/40/10 split 
 
 Use a new path for `--output-dir` to keep process logs, node data, and the JSON report. The report includes complete-operation latency with retries, per-fault election and recovery evidence, and post-restart checks. The `first_write_ms` field measures from the kill request to the first client write acknowledged by the replacement after routing resumes. The test uses the production wire protocol over loopback and measures one controlled failure mode with an available majority.
 
+### Run on separate hosts
+
+Use three dedicated test replicas with fresh data directories and a workload client that stays up during the faults. Configure each replica with a private Raft listener, the same three voter IDs, reachable peer endpoints, `KVRAFT_PRE_VOTE=1`, and `KVRAFT_FOLLOWER_READS=1`. Restrict access to the client and peer ports to the test network. Give the coordinator three client endpoints in node ID order.
+
+    python3 scripts/mixed-cluster.py \
+      --node replica1.test:7100 --node replica2.test:7100 --node replica3.test:7100 \
+      --controller /path/to/test-node-controller --wal-backend io_uring \
+      --seconds 180 --rounds 5 --workers 8 --rate 180 --value-bytes 65536 \
+      --output-dir target/mixed-separate-hosts
+
+The controller is a local executable that receives an action and a node ID. Map each ID to the intended test replica. `start ID` launches the replica using its original data directory. `kill ID` abruptly stops the requested replica and returns after the fault takes effect. `stop ID` stops a replica for a cluster restart or final cleanup and succeeds if it is already down. Keep the controller scoped to the test processes and storage. The harness may call `stop` after an unsuccessful `start`. Controller output is inherited, so capture stdout and stderr along with the settings and JSON report.
+
+For a physical power-loss run, use a dedicated test machine with independently controlled power and approved test storage. Keep the other replicas and the verifier powered. Record the power-control events and the machine's boot identifier before and after each cut. Reopen the original data and verify the workload through recovery. Record which devices and caches share the machine's power supply so the results identify the tested failure domain.
+
 ## YCSB Workloads A, B, C and E
 
 Use a dedicated cluster and pass the current leader port. The runner needs Python 3.10+, JDK 11+, and access to Maven Central and GitHub on its first run. It pins YCSB 0.17.0 and checks the SHA-256 of the downloaded jars, source archive, and workload files before caching them under `target/ycsb-0.17.0`. It compiles a patched `CoreWorkload` that generates the same deterministic value bytes with an incremental hash and converts verification timings to microseconds before narrowing the counter. The patched `ClientThread` keeps the initial throttle delay in a 64-bit integer so low target rates work with several workers.
