@@ -10,6 +10,8 @@ import time
 from contextlib import AsyncExitStack, closing, contextmanager
 from pathlib import Path
 
+from mixed_failover import add_workload_arguments, run_mixed, validate_workload
+
 BIN = Path(__file__).resolve().parents[1] / "target/release/kvraft"
 NODES = (1, 2, 3)
 FOLLOWER_READ_REFUSALS = (
@@ -275,15 +277,15 @@ async def run(directory, options):
             await start(node)
         leader = await elected(NODES)
         if options.mixed_failover:
-            from mixed_failover import run_mixed
-
             async def status(node):
                 return dict(field.split("=", 1) for field in (await client(node, "ping")).split())
 
             async def kill(node):
                 await stop(processes[node])
 
-            await run_mixed(directory, options, ports, leader, elected, start, kill, stop_all, status)
+            endpoints = {node: ("127.0.0.1", port) for node, port in ports.items()}
+            await run_mixed(directory, options, endpoints, leader, elected, start, kill,
+                            stop_all, status)
             return
         if options.check_transfer_reply_loss:
             target = next(node for node in NODES if node != leader)
@@ -600,9 +602,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=0)
     parser.add_argument("--output-dir", type=Path, help="retain logs and node data in a new directory")
-    parser.add_argument("--workers", type=int, default=8, help="concurrent mixed workload clients")
-    parser.add_argument("--rate", type=int, default=240, help="target mixed operations per second")
-    parser.add_argument("--value-bytes", type=int, default=65536, help="mixed workload PUT value size")
+    add_workload_arguments(parser)
     parser.add_argument("--binary", type=lambda path: Path(path).resolve(), default=BIN)
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--mixed-failover", action="store_true", help="run concurrent verified reads and writes while killing leaders")
@@ -628,10 +628,7 @@ if __name__ == "__main__":
     if opts.inherited_listeners and os.name != "posix":
         parser.error("inherited listeners require Unix")
     if opts.mixed_failover:
-        if not 1 <= opts.workers <= 12 or not opts.workers <= opts.rate <= 10000:
-            parser.error("mixed failover requires 1 to 12 workers and a rate at least equal to workers")
-        if not 1 <= opts.value_bytes <= 65536 or opts.seconds < 6 * (opts.rounds + 1):
-            parser.error("mixed failover requires values of 1 to 65536 bytes and at least six seconds per interval")
+        validate_workload(parser, opts)
         opts.verify_follower_reads = True
         opts.split_peer_listeners = True
         opts.inherited_listeners = os.name == "posix"

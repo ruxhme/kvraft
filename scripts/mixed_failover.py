@@ -1,4 +1,4 @@
-"""Drive a verified mixed workload from the loopback partition harness."""
+"""Drive a verified mixed workload against a Raft cluster."""
 
 import asyncio
 from collections import Counter
@@ -44,8 +44,8 @@ def unpack_field(payload, offset):
 
 
 class Wire:
-    def __init__(self, ports):
-        self.ports = ports
+    def __init__(self, endpoints):
+        self.endpoints = endpoints
         self.node = None
         self.writer = None
 
@@ -57,7 +57,7 @@ class Wire:
     async def exchange(self, node, payload):
         if self.writer is None or self.node != node:
             self.close()
-            self.reader, self.writer = await asyncio.open_connection("127.0.0.1", self.ports[node])
+            self.reader, self.writer = await asyncio.open_connection(*self.endpoints[node])
             self.node = node
         self.writer.write(field(payload))
         await self.writer.drain()
@@ -156,8 +156,21 @@ def percentile(samples, quantile):
     return round(sorted(samples)[math.ceil(len(samples) * quantile) - 1] * 1000, 2)
 
 
-async def run_mixed(directory, options, ports, initial_leader, elected, start, kill, stop_all, status):
-    nodes = tuple(ports)
+def add_workload_arguments(parser):
+    parser.add_argument("--workers", type=int, default=8, help="concurrent mixed workload clients")
+    parser.add_argument("--rate", type=int, default=240, help="target mixed operations per second")
+    parser.add_argument("--value-bytes", type=int, default=65536, help="mixed workload PUT value size")
+
+
+def validate_workload(parser, options):
+    if not 1 <= options.workers <= 12 or not options.workers <= options.rate <= 10000:
+        parser.error("mixed failover requires 1 to 12 workers and a rate at least equal to workers")
+    if not 1 <= options.value_bytes <= 65536 or options.seconds < 6 * (options.rounds + 1):
+        parser.error("mixed failover requires values of 1 to 65536 bytes and at least six seconds per interval")
+
+
+async def run_mixed(directory, options, endpoints, initial_leader, elected, start, kill, stop_all, status):
+    nodes = tuple(endpoints)
     leader = initial_leader
     counters = Counter()
     ack_by_node = Counter()
@@ -189,7 +202,7 @@ async def run_mixed(directory, options, ports, initial_leader, elected, start, k
                 await asyncio.sleep(0.04)
         return route
 
-    with closing(Wire(ports)) as wire:
+    with closing(Wire(endpoints)) as wire:
         route = router(wire)
         for worker in workers:
             for key in worker.oracle:
@@ -204,7 +217,7 @@ async def run_mixed(directory, options, ports, initial_leader, elected, start, k
         keys = tuple(worker.oracle)
         interval = options.workers / options.rate
         due = measured_start + (worker.id - 1) / options.rate
-        with closing(Wire(ports)) as wire:
+        with closing(Wire(endpoints)) as wire:
             route = router(wire)
             while due < end and time.monotonic() < end:
                 await asyncio.sleep(max(0, due - time.monotonic()))
@@ -296,7 +309,7 @@ async def run_mixed(directory, options, ports, initial_leader, elected, start, k
 
     async def verify():
         totals = Counter()
-        with closing(Wire(ports)) as wire:
+        with closing(Wire(endpoints)) as wire:
             for worker in workers:
                 request, index = worker.last
                 if Wire.ack(await wire.request(leader, request)) != index:
