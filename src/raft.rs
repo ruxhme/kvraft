@@ -7,7 +7,7 @@ use crate::storage::codec::{Crc32, MAX_RECORD_BYTES, crc32, invalid};
 use crate::storage::{Store, StoreOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -446,16 +446,7 @@ fn snapshot_size_error() -> io::Error {
     )
 }
 
-fn collect_snapshot_rows(
-    store: &Store,
-    sessions: &Sessions,
-    membership: Option<&Membership>,
-    byte_limit: usize,
-) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let row_budget = snapshot_row_budget(byte_limit, sessions, membership)?;
-    store.scan_with_budget(b"", None, MAX_SNAPSHOT_ENTRIES + 1, row_budget)
-}
-
+#[cfg(test)]
 fn encode_snapshot_with_sessions(
     last_included_index: u64,
     last_included_term: u64,
@@ -463,18 +454,43 @@ fn encode_snapshot_with_sessions(
     sessions: &Sessions,
     membership: Option<&Membership>,
 ) -> io::Result<Snapshot> {
+    let mut output = io::Cursor::new(Vec::new());
+    write_snapshot(
+        &mut output,
+        (last_included_index, last_included_term),
+        sessions,
+        membership,
+        MAX_SNAPSHOT_BYTES,
+        |write_row| {
+            entries
+                .iter()
+                .try_for_each(|(key, value)| write_row(key, value))
+        },
+    )?;
+    Ok(Snapshot {
+        last_included_index,
+        last_included_term,
+        entries,
+        sessions: sessions.clone(),
+        membership: membership.cloned(),
+        bytes: output.into_inner(),
+    })
+}
+
+type SnapshotRowWriter<'a> = dyn FnMut(&[u8], &[u8]) -> io::Result<()> + 'a;
+
+fn write_snapshot(
+    output: &mut (impl Read + Write + Seek),
+    (last_included_index, last_included_term): (u64, u64),
+    sessions: &Sessions,
+    membership: Option<&Membership>,
+    byte_limit: usize,
+    visit_rows: impl FnOnce(&mut SnapshotRowWriter<'_>) -> io::Result<()>,
+) -> io::Result<()> {
     if last_included_index == 0 || last_included_term == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Raft snapshot index and term must be non-zero",
-        ));
-    }
-    let count = u64::try_from(entries.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many snapshot keys"))?;
-    if count > MAX_SNAPSHOT_ENTRIES as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "Raft snapshot exceeds the configured key-count limit",
         ));
     }
     if sessions.len() > MAX_SESSIONS {
@@ -485,31 +501,29 @@ fn encode_snapshot_with_sessions(
             "Raft snapshot configuration index is outside its committed prefix",
         ));
     }
-    let row_budget = snapshot_row_budget(MAX_SNAPSHOT_BYTES, sessions, membership)?;
-    let remaining = entries
-        .iter()
-        .try_fold(row_budget, |remaining, (key, value)| {
-            remaining
-                .checked_sub(8 + key.len() + value.len())
-                .ok_or_else(snapshot_size_error)
-        })?;
-    // Reserve the encoded size once. Both it and the collected rows are bounded
-    // by the snapshot limit, without growing the output buffer geometrically.
-    let mut bytes = Vec::with_capacity(MAX_SNAPSHOT_BYTES - remaining);
+    let mut remaining = snapshot_row_budget(byte_limit, sessions, membership)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, &mut *output);
     let include_sessions = membership.is_some() || !sessions.is_empty();
-    bytes.extend_from_slice(if membership.is_some() {
+    writer.write_all(if membership.is_some() {
         MEMBERSHIP_SNAPSHOT_MAGIC
     } else if sessions.is_empty() {
         SNAPSHOT_MAGIC
     } else {
         SESSION_SNAPSHOT_MAGIC
-    });
-    bytes.extend_from_slice(&last_included_index.to_be_bytes());
-    bytes.extend_from_slice(&last_included_term.to_be_bytes());
-    bytes.extend_from_slice(&count.to_be_bytes());
-    let mut previous_key: Option<&[u8]> = None;
-    for (key, value) in &entries {
-        if key.is_empty() || previous_key.is_some_and(|previous| previous >= key.as_slice()) {
+    })?;
+    writer.write_all(&last_included_index.to_be_bytes())?;
+    writer.write_all(&last_included_term.to_be_bytes())?;
+    writer.write_all(&0u64.to_be_bytes())?;
+    let mut count = 0u64;
+    let mut previous_key = Vec::new();
+    visit_rows(&mut |key, value| {
+        if count == MAX_SNAPSHOT_ENTRIES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "Raft snapshot exceeds the configured key-count limit",
+            ));
+        }
+        if key.is_empty() || previous_key.as_slice() >= key {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "snapshot keys must be non-empty, strictly sorted, and unique",
@@ -525,43 +539,48 @@ fn encode_snapshot_with_sessions(
                 "snapshot record exceeds the storage record limit",
             ));
         }
-        let key_len = u32::try_from(key.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "snapshot key is too large")
-        })?;
-        let value_len = u32::try_from(value.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "snapshot value is too large")
-        })?;
-        bytes.extend_from_slice(&key_len.to_be_bytes());
-        bytes.extend_from_slice(key);
-        bytes.extend_from_slice(&value_len.to_be_bytes());
-        bytes.extend_from_slice(value);
-        previous_key = Some(key);
-    }
+        remaining = remaining
+            .checked_sub(8 + key.len() + value.len())
+            .ok_or_else(snapshot_size_error)?;
+        write_snapshot_field(&mut writer, key)?;
+        write_snapshot_field(&mut writer, value)?;
+        previous_key.clear();
+        previous_key.extend_from_slice(key);
+        count += 1;
+        Ok(())
+    })?;
     if let Some(config) = membership {
-        bytes.extend_from_slice(&config.index.to_be_bytes());
-        encode_bytes(
-            &mut bytes,
+        writer.write_all(&config.index.to_be_bytes())?;
+        write_snapshot_field(
+            &mut writer,
             &encode_configuration(&config.voters, config.outgoing.as_ref()),
         )?;
     }
     if include_sessions {
-        bytes.extend_from_slice(&(sessions.len() as u64).to_be_bytes());
+        writer.write_all(&(sessions.len() as u64).to_be_bytes())?;
         for (&id, session) in sessions {
-            bytes.extend_from_slice(&id.to_be_bytes());
-            bytes.extend_from_slice(&session.sequence.to_be_bytes());
-            bytes.extend_from_slice(&session.index.to_be_bytes());
-            bytes.extend_from_slice(&session.digest);
+            writer.write_all(&id.to_be_bytes())?;
+            writer.write_all(&session.sequence.to_be_bytes())?;
+            writer.write_all(&session.index.to_be_bytes())?;
+            writer.write_all(&session.digest)?;
         }
     }
-    bytes.extend_from_slice(&crc32(&bytes).to_be_bytes());
-    Ok(Snapshot {
-        last_included_index,
-        last_included_term,
-        entries,
-        sessions: sessions.clone(),
-        membership: membership.cloned(),
-        bytes,
-    })
+    // The count is known only after visiting the merge. Include the final header
+    // in the checksum by reading the staged bytes back in bounded chunks.
+    let payload_len = writer.stream_position()?;
+    writer.seek(SeekFrom::Start(SNAPSHOT_PREFIX_BYTES as u64))?;
+    writer.write_all(&count.to_be_bytes())?;
+    writer.flush()?;
+    drop(writer);
+    output.rewind()?;
+    let checksum = read_snapshot_checksum(output, payload_len)?;
+    output.write_all(&checksum.to_be_bytes())
+}
+
+fn write_snapshot_field(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(|_| invalid("snapshot field is too large"))?;
+    writer.write_all(&len.to_be_bytes())?;
+    writer.write_all(bytes)
 }
 
 fn snapshot_base(bytes: &[u8]) -> io::Result<(u64, u64)> {
@@ -616,21 +635,26 @@ impl SnapshotSource {
     }
 
     fn validate_checksum(&mut self) -> io::Result<()> {
-        let mut checksum = Crc32::new();
-        let mut payload = (&mut self.file).take(self.len - 4);
-        let mut buffer = [0; 64 * 1024];
-        while payload.limit() != 0 {
-            let count = payload.limit().min(buffer.len() as u64) as usize;
-            payload.read_exact(&mut buffer[..count])?;
-            checksum.update(&buffer[..count]);
-        }
+        let checksum = read_snapshot_checksum(&mut self.file, self.len - 4)?;
         let mut trailer = [0; 4];
         self.file.read_exact(&mut trailer)?;
-        if checksum.finish() != u32::from_be_bytes(trailer) {
+        if checksum != u32::from_be_bytes(trailer) {
             return Err(invalid("Raft snapshot checksum mismatch"));
         }
         Ok(())
     }
+}
+
+fn read_snapshot_checksum(reader: &mut impl Read, mut len: u64) -> io::Result<u32> {
+    let mut checksum = Crc32::new();
+    let mut buffer = [0; 64 * 1024];
+    while len != 0 {
+        let count = len.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..count])?;
+        checksum.update(&buffer[..count]);
+        len -= count as u64;
+    }
+    Ok(checksum.finish())
 }
 
 fn decode_snapshot(bytes: Vec<u8>) -> io::Result<Snapshot> {
@@ -778,15 +802,43 @@ impl Drop for SnapshotInstallActivity<'_> {
 
 impl StagedSnapshot {
     fn write(directory: &Path, snapshot: &Snapshot) -> io::Result<Self> {
+        Self::create(directory, |file| file.write_all(&snapshot.bytes))
+    }
+
+    fn create(
+        directory: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let path = directory.join("raft.snapshot.tmp");
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
+            .read(true)
             .write(true)
             .open(&path)?;
-        file.write_all(&snapshot.bytes)?;
-        file.sync_all()?;
-        Ok(Self { path })
+        let staged = Self { path };
+        let result = write(&mut file).and_then(|()| file.sync_all());
+        drop(file);
+        result?;
+        Ok(staged)
+    }
+
+    fn from_store(
+        directory: &Path,
+        base: (u64, u64),
+        store: &Store,
+        sessions: &Sessions,
+        membership: Option<&Membership>,
+        byte_limit: usize,
+    ) -> io::Result<Self> {
+        Self::create(directory, |file| {
+            write_snapshot(file, base, sessions, membership, byte_limit, |write_row| {
+                store.visit_range(b"", None, |key, value| {
+                    write_row(&key, &value)?;
+                    Ok(true)
+                })
+            })
+        })
     }
 }
 
@@ -1104,16 +1156,20 @@ impl RaftPersistence {
     #[cfg(test)]
     fn persist_snapshot(&mut self, snapshot: &Snapshot, suffix: &[LogEntry]) -> io::Result<()> {
         let staged = StagedSnapshot::write(&self.directory, snapshot)?;
-        self.persist_staged_snapshot(snapshot, suffix, &staged.path)
+        self.persist_staged_snapshot(
+            (snapshot.last_included_index, snapshot.last_included_term),
+            suffix,
+            &staged.path,
+        )
     }
 
     fn persist_staged_snapshot(
         &mut self,
-        snapshot: &Snapshot,
+        (base_index, base_term): (u64, u64),
         suffix: &[LogEntry],
         staged_path: &Path,
     ) -> io::Result<()> {
-        if snapshot.last_included_index <= self.base_index {
+        if base_index <= self.base_index {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Raft snapshot must advance the journal base",
@@ -1123,11 +1179,7 @@ impl RaftPersistence {
         fs::rename(staged_path, &snapshot_path)?;
         File::open(&self.directory)?.sync_all()?;
 
-        if let Err(error) = self.rewrite_log_with_base(
-            snapshot.last_included_index,
-            snapshot.last_included_term,
-            suffix,
-        ) {
+        if let Err(error) = self.rewrite_log_with_base(base_index, base_term, suffix) {
             self.failure = Some(error.to_string());
             return Err(error);
         }
@@ -2738,7 +2790,11 @@ impl RaftNode {
             .persistence
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .persist_staged_snapshot(&snapshot, &suffix, &staged.path)
+            .persist_staged_snapshot(
+                (snapshot.last_included_index, snapshot.last_included_term),
+                &suffix,
+                &staged.path,
+            )
         {
             *self
                 .fatal_error
@@ -4148,30 +4204,15 @@ impl RaftNode {
         };
 
         let snapshot_membership = (membership.index != 0).then_some(&membership);
-        let entries = match collect_snapshot_rows(
+        let staged = match StagedSnapshot::from_store(
+            &self.data_dir,
+            (index, included_term),
             &self.store,
             sessions,
             snapshot_membership,
             MAX_SNAPSHOT_BYTES,
         ) {
-            Ok(entries) => entries,
-            Err(error) => {
-                eprintln!(
-                    "node {} could not read state for a snapshot: {error}",
-                    self.id
-                );
-                self.defer_snapshot_attempt(index);
-                return Ok(());
-            }
-        };
-        let snapshot = match encode_snapshot_with_sessions(
-            index,
-            included_term,
-            entries,
-            sessions,
-            snapshot_membership,
-        ) {
-            Ok(snapshot) => snapshot,
+            Ok(staged) => staged,
             Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
                 eprintln!(
                     "node {} state snapshot is too large to transfer: {error}",
@@ -4180,14 +4221,6 @@ impl RaftNode {
                 self.defer_snapshot_attempt(index);
                 return Ok(());
             }
-            Err(error) => {
-                eprintln!("node {} could not encode a Raft snapshot: {error}", self.id);
-                self.defer_snapshot_attempt(index);
-                return Ok(());
-            }
-        };
-        let staged = match StagedSnapshot::write(&self.data_dir, &snapshot) {
-            Ok(staged) => staged,
             Err(error) => {
                 eprintln!("node {} could not stage a Raft snapshot: {error}", self.id);
                 self.defer_snapshot_attempt(index);
@@ -4210,7 +4243,7 @@ impl RaftNode {
             .persistence
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .persist_staged_snapshot(&snapshot, &suffix, &staged.path)
+            .persist_staged_snapshot((index, included_term), &suffix, &staged.path)
         {
             *self
                 .fatal_error
@@ -5203,14 +5236,15 @@ mod applied_checkpoint_tests {
     }
 
     #[test]
-    fn snapshot_collection_reserves_bytes_for_metadata_and_stops_at_the_limit() -> io::Result<()> {
-        let directory = test_directory("snapshot-collection-budget")?;
+    fn snapshot_streaming_preserves_rows_and_cleans_up_at_the_byte_limit() -> io::Result<()> {
+        let directory = test_directory("snapshot-streaming-budget")?;
         let store = Store::open(&directory, StoreOptions::default())?;
         store.put(b"a", b"flushed")?;
         store.put(b"old", b"deleted")?;
         store.flush()?;
         store.delete(b"old")?;
-        store.put(b"b", b"active")?;
+        let large_value = vec![11; 128 * 1024];
+        store.put(b"b", &large_value)?;
 
         let sessions = BTreeMap::from([(
             7,
@@ -5223,22 +5257,47 @@ mod applied_checkpoint_tests {
         let membership = Membership::stable(8, Voters::new(vec![1, 2, 3])?);
         let expected = vec![
             (b"a".to_vec(), b"flushed".to_vec()),
-            (b"b".to_vec(), b"active".to_vec()),
+            (b"b".to_vec(), large_value),
         ];
-        let snapshot =
-            encode_snapshot_with_sessions(8, 2, expected.clone(), &sessions, Some(&membership))?;
-        assert_eq!(
-            collect_snapshot_rows(&store, &sessions, Some(&membership), snapshot.bytes.len())?,
-            expected
-        );
-        let error = collect_snapshot_rows(
+        let byte_limit = MIN_SNAPSHOT_BYTES
+            + 12
+            + configuration_size(&membership.voters, None)
+            + 8
+            + SESSION_BYTES
+            + expected
+                .iter()
+                .map(|(key, value)| 8 + key.len() + value.len())
+                .sum::<usize>();
+        let staged = StagedSnapshot::from_store(
+            &directory,
+            (8, 2),
             &store,
             &sessions,
             Some(&membership),
-            snapshot.bytes.len() - 1,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("exceeds its byte limit"));
+            byte_limit,
+        )?;
+        assert_eq!(fs::metadata(&staged.path)?.len(), byte_limit as u64);
+        let snapshot = read_snapshot(&staged.path)?.expect("staged snapshot");
+        assert_eq!(snapshot.entries, expected);
+        assert_eq!(snapshot.sessions, sessions);
+        assert_eq!(snapshot.membership.as_ref(), Some(&membership));
+        let staged_path = staged.path.clone();
+        drop(staged);
+        assert!(!staged_path.exists());
+
+        let result = StagedSnapshot::from_store(
+            &directory,
+            (8, 2),
+            &store,
+            &sessions,
+            Some(&membership),
+            byte_limit - 1,
+        );
+        assert_eq!(
+            result.err().expect("snapshot exceeds its budget").kind(),
+            io::ErrorKind::OutOfMemory,
+        );
+        assert!(!staged_path.exists());
 
         drop(store);
         fs::remove_dir_all(directory)?;

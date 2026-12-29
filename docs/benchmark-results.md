@@ -662,3 +662,16 @@ Each run used fresh data and measured 180 seconds with eight clients, a 180 oper
 Each replacement acknowledged at least 540 writes while the original leader was down. In the forced VM run the original leader booted from the same virtual disk and rejoined with a different Linux boot ID after each fault. The last boot logs from both affected guests recorded ext4 journal recovery. Each verification pass checked 576 point reads, 24 scans, and eight replayed mutations at their original commit indices. Those checks passed in both runs after healing and again after restarting all replica processes. [Process failover report](verification/v0.1.1-linux-vm-process-failover.json) · [VM failover report with boot IDs](verification/v0.1.1-linux-vm-guest-failover.json)
 
 Failover across independent physical hosts and durability under physical loss of power remain open validation items.
+
+### Streaming local snapshot creation
+
+The test loaded 1,536 distinct 64 KiB values through eight clients on a single ARM64 node with the blocking WAL. The next write crossed the snapshot threshold at index 1,538. The Mac sampled process RSS during that write until the node reported the new snapshot index. Time includes staging, file sync, and journal compaction. The samples ran in baseline, streaming, streaming, baseline order on an Apple M2 with macOS 27.3.
+
+| Build | RSS before trigger | Highest sampled RSS | Time to publish |
+| --- | ---: | ---: | ---: |
+| v0.1.1 A | 123.2 MiB | 309.8 MiB | 164.43 ms |
+| Streaming A | 116.5 MiB | 124.8 MiB | 137.89 ms |
+| Streaming B | 125.1 MiB | 125.2 MiB | 135.06 ms |
+| v0.1.1 B | 122.3 MiB | 308.5 MiB | 188.74 ms |
+
+Each run produced the same 100,698,660-byte snapshot. The node was killed after publication, and the v0.1.1 executable reopened the directory and verified all 1,536 values in each run. The RSS samples cover local creation. Startup recovery and follower installation have separate memory costs. [Snapshot design](architecture.md#raft-state-and-protocol)

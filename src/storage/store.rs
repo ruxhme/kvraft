@@ -939,6 +939,27 @@ impl Store {
         if limit == 0 || end_exclusive.is_some_and(|end| end <= start_inclusive) {
             return Ok(Vec::new());
         }
+        let mut results = Vec::with_capacity(limit.min(1024));
+        self.visit_range(start_inclusive, end_exclusive, |key, value| {
+            let row_bytes = 8 + key.len() + value.len(); // two wire size prefixes
+            remaining_bytes = remaining_bytes.checked_sub(row_bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "scan response exceeds its byte limit",
+                )
+            })?;
+            results.push((key, value));
+            Ok(results.len() < limit)
+        })?;
+        Ok(results)
+    }
+
+    pub(crate) fn visit_range(
+        &self,
+        start_inclusive: &[u8],
+        end_exclusive: Option<&[u8]>,
+        mut visit: impl FnMut(Vec<u8>, Vec<u8>) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let barrier = self
             .write_barrier
             .write()
@@ -977,22 +998,13 @@ impl Store {
             sources.push(ScanSource::MemTable(snapshot.into_iter()));
         }
 
-        let mut results = Vec::with_capacity(limit.min(1024));
         merge_newest(sources, |record| {
-            let Some(value) = record.value else {
-                return Ok(true);
-            };
-            let row_bytes = 8 + record.key.len() + value.len(); // two wire size prefixes
-            remaining_bytes = remaining_bytes.checked_sub(row_bytes).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "scan response exceeds its byte limit",
-                )
-            })?;
-            results.push((record.key, value));
-            Ok(results.len() < limit)
-        })?;
-        Ok(results)
+            if let Some(value) = record.value {
+                visit(record.key, value)
+            } else {
+                Ok(true)
+            }
+        })
     }
 
     pub fn flush(&self) -> io::Result<()> {
