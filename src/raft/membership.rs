@@ -9,6 +9,7 @@ use crate::storage::codec::{crc32, invalid};
 
 const BOOTSTRAP_MAGIC: &[u8; 8] = b"P3BOOT01";
 const MAX_VOTERS: usize = 1024;
+pub(super) const MAX_CONFIGURATION_BYTES: usize = 9 + 2 * 8 * MAX_VOTERS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Voters(Arc<[u64]>);
