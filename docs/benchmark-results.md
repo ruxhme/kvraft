@@ -685,4 +685,15 @@ Both builds recovered or installed a 100,698,660-byte snapshot of 1,536 distinct
 | Startup recovery | 292.2–292.7 MiB | 7.8 MiB | 1.17–1.19 s | 0.94–1.21 s |
 | Chunked follower installation | 292.7–295.1 MiB | 8.8–9.7 MiB | 0.49–1.62 s | 0.34–1.43 s |
 
-Every sample verified all 1,536 values. The followers installed byte-identical snapshots. In one streaming run, the original leader was killed after the third replica joined. The replacement acknowledged another write, and the third replica verified that write and the full fixture after restarting. Elapsed times include election or transfer and vary between samples. The single-frame receive path continues to buffer its message before staging. [Raw samples](verification/snapshot-recovery-memory.json) · [Snapshot design](architecture.md#raft-state-and-protocol)
+Every sample verified all 1,536 values. The followers installed byte-identical snapshots. In one streaming run, the original leader was killed after the third replica joined. The replacement acknowledged another write, and the third replica verified that write and the full fixture after restarting. Elapsed times include election or transfer and vary between samples. Transfers in these samples used the chunked protocol. [Raw samples](verification/snapshot-recovery-memory.json) · [Snapshot design](architecture.md#raft-state-and-protocol)
+
+### Streaming single-frame snapshot transfers
+
+Two live replicas installed a 65,559,036-byte snapshot on a fresh third replica. The snapshot held 1,000 distinct 64 KiB values. A local TCP relay counted the frames and confirmed that each sample used one InstallSnapshot frame and zero chunked snapshot frames. The test sampled the sender and follower's process RSS from follower launch through installation on an Apple M2 with macOS 27.3 and the blocking WAL. Each same-build pair ran twice, in baseline, streaming, streaming, baseline order.
+
+| Process | Buffered peak RSS | Streaming peak RSS |
+| --- | ---: | ---: |
+| Sender | 133.6–134.7 MiB | 10.6–10.8 MiB |
+| Follower | 131.8–132.5 MiB | 9.7–9.9 MiB |
+
+One mixed-version sample ran in each direction between the baseline and streaming builds. All six runs installed byte-identical snapshots and verified all 1,000 values. In one streaming run, killing the original leader elected a replacement that acknowledged another write. The follower verified the fixture and the post-failover write after restarting. [Raw samples](verification/single-frame-snapshot-memory.json) · [Snapshot design](architecture.md#raft-state-and-protocol)

@@ -1,0 +1,84 @@
+{
+  "host_cpu": "Apple M2",
+  "host_os": "macOS 27.3",
+  "wal_backend": "blocking",
+  "keys": 1000,
+  "value_bytes": 65536,
+  "baseline_commit": "d6fb5b7d41d2f9d41639626b2ba176b6f9c0e255",
+  "baseline_binary_sha256": "0ba296a23b05edcce7a00ba4994bfba9bf2e3261e49c00dd2d655477b7d56f8b",
+  "streaming_binary_sha256": "067ba44fedd729c364f92cd8eafc565b2b346e7065cadb8d8838b2a1795620f6",
+  "samples": [
+    {
+      "sample": "buffered-a",
+      "snapshot_bytes": 65559036,
+      "snapshot_sha256": "d3ff1820b78dcd39ebb9e020d3a6caf2cf5577c9dfa28bccdee3889066ae4015",
+      "frames": 1,
+      "verified": 1000,
+      "samples": 52,
+      "sender_peak_rss_kib": 137920,
+      "follower_peak_rss_kib": 135648,
+      "elapsed_ms": 715.29
+    },
+    {
+      "sample": "streaming-a",
+      "snapshot_bytes": 65559036,
+      "snapshot_sha256": "d3ff1820b78dcd39ebb9e020d3a6caf2cf5577c9dfa28bccdee3889066ae4015",
+      "frames": 1,
+      "verified": 1000,
+      "samples": 29,
+      "sender_peak_rss_kib": 10896,
+      "follower_peak_rss_kib": 9968,
+      "elapsed_ms": 353.74,
+      "failover": {
+        "old_leader": 1,
+        "replacement": 2,
+        "index": 1005,
+        "verified_after_restart": 1000
+      }
+    },
+    {
+      "sample": "streaming-b",
+      "snapshot_bytes": 65559036,
+      "snapshot_sha256": "d3ff1820b78dcd39ebb9e020d3a6caf2cf5577c9dfa28bccdee3889066ae4015",
+      "frames": 1,
+      "verified": 1000,
+      "samples": 41,
+      "sender_peak_rss_kib": 11008,
+      "follower_peak_rss_kib": 10160,
+      "elapsed_ms": 516.84
+    },
+    {
+      "sample": "buffered-b",
+      "snapshot_bytes": 65559036,
+      "snapshot_sha256": "d3ff1820b78dcd39ebb9e020d3a6caf2cf5577c9dfa28bccdee3889066ae4015",
+      "frames": 1,
+      "verified": 1000,
+      "samples": 35,
+      "sender_peak_rss_kib": 136784,
+      "follower_peak_rss_kib": 134928,
+      "elapsed_ms": 468.07
+    },
+    {
+      "sample": "buffered-to-streaming",
+      "snapshot_bytes": 65559036,
+      "snapshot_sha256": "d3ff1820b78dcd39ebb9e020d3a6caf2cf5577c9dfa28bccdee3889066ae4015",
+      "frames": 1,
+      "verified": 1000,
+      "samples": 63,
+      "sender_peak_rss_kib": 148064,
+      "follower_peak_rss_kib": 8832,
+      "elapsed_ms": 817.61
+    },
+    {
+      "sample": "streaming-to-buffered",
+      "snapshot_bytes": 65559036,
+      "snapshot_sha256": "d3ff1820b78dcd39ebb9e020d3a6caf2cf5577c9dfa28bccdee3889066ae4015",
+      "frames": 1,
+      "verified": 1000,
+      "samples": 85,
+      "sender_peak_rss_kib": 10576,
+      "follower_peak_rss_kib": 135216,
+      "elapsed_ms": 1062.14
+    }
+  ]
+}

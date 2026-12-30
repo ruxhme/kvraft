@@ -6,6 +6,9 @@ use std::net::TcpStream;
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SCAN_ROWS: u32 = 1_000;
 const VALUE_RESPONSE_TAG: u8 = 0x82;
+const INSTALL_SNAPSHOT_TAG: u8 = 0x14;
+const SNAPSHOT_HEADER_BYTES: usize = 1 + 4 * 8 + 4;
+const LEADER_PROGRESS_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientRequest {
@@ -130,15 +133,91 @@ pub enum Message {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotFrame {
+    pub term: u64,
+    pub leader_id: u64,
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub length: usize,
+}
+
+impl SnapshotFrame {
+    pub(crate) fn copy_body(
+        self,
+        reader: &mut impl Read,
+        writer: &mut impl Write,
+        mut on_progress: impl FnMut(),
+    ) -> io::Result<()> {
+        let mut buffer = [0; 64 * 1024];
+        let mut copied = 0;
+        while copied < self.length {
+            let size = (self.length - copied).min(buffer.len());
+            reader.read_exact(&mut buffer[..size])?;
+            writer.write_all(&buffer[..size])?;
+            copied += size;
+            if copied == self.length || copied.is_multiple_of(LEADER_PROGRESS_BYTES) {
+                on_progress();
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum ReceivedFrame {
+    Message(Message),
+    /// Only the header has been read. The caller must consume the body or close the socket.
+    Snapshot(SnapshotFrame),
+}
+
 pub fn write_frame(stream: &mut TcpStream, message: &Message) -> io::Result<()> {
-    if let Message::ClientResult(ClientResult::Value(Some(value))) = message {
-        write_value_frame(stream, value)?;
-    } else {
-        let payload = encode_message(message)?;
-        stream.write_all(&frame_length(payload.len())?)?;
-        stream.write_all(&payload)?;
+    match message {
+        Message::ClientResult(ClientResult::Value(Some(value))) => {
+            write_value_frame(stream, value)?
+        }
+        Message::InstallSnapshot {
+            term,
+            leader_id,
+            last_included_index,
+            last_included_term,
+            snapshot,
+        } => {
+            let header = SnapshotFrame {
+                term: *term,
+                leader_id: *leader_id,
+                last_included_index: *last_included_index,
+                last_included_term: *last_included_term,
+                length: snapshot.len(),
+            };
+            return write_snapshot_frame(stream, header, &mut snapshot.as_slice());
+        }
+        _ => {
+            let payload = encode_message(message)?;
+            stream.write_all(&frame_length(payload.len())?)?;
+            stream.write_all(&payload)?;
+        }
     }
     stream.flush()
+}
+
+pub(crate) fn write_snapshot_frame(
+    writer: &mut impl Write,
+    header: SnapshotFrame,
+    source: &mut impl Read,
+) -> io::Result<()> {
+    let mut bytes = [0; 4 + SNAPSHOT_HEADER_BYTES];
+    bytes[..4].copy_from_slice(&frame_length(
+        header.length.saturating_add(SNAPSHOT_HEADER_BYTES),
+    )?);
+    bytes[4] = INSTALL_SNAPSHOT_TAG;
+    bytes[5..13].copy_from_slice(&header.term.to_be_bytes());
+    bytes[13..21].copy_from_slice(&header.leader_id.to_be_bytes());
+    bytes[21..29].copy_from_slice(&header.last_included_index.to_be_bytes());
+    bytes[29..37].copy_from_slice(&header.last_included_term.to_be_bytes());
+    bytes[37..].copy_from_slice(&(header.length as u32).to_be_bytes());
+    writer.write_all(&bytes)?;
+    header.copy_body(source, writer, || {})?;
+    writer.flush()
 }
 
 fn frame_length(bytes: usize) -> io::Result<[u8; 4]> {
@@ -179,12 +258,27 @@ pub fn read_frame(stream: &mut TcpStream) -> io::Result<Message> {
 
 pub fn read_frame_with_leader_hint<F>(
     stream: &mut TcpStream,
-    on_leader_hint: F,
+    mut on_leader_hint: F,
 ) -> io::Result<Message>
 where
     F: FnMut(u64, u64),
 {
-    read_frame_for_listener(stream, RequestListener::Shared, on_leader_hint)
+    match read_frame_for_listener(stream, RequestListener::Shared, &mut on_leader_hint)? {
+        ReceivedFrame::Message(message) => Ok(message),
+        ReceivedFrame::Snapshot(header) => {
+            let mut snapshot = Vec::with_capacity(header.length);
+            header.copy_body(stream, &mut snapshot, || {
+                on_leader_hint(header.term, header.leader_id);
+            })?;
+            Ok(Message::InstallSnapshot {
+                term: header.term,
+                leader_id: header.leader_id,
+                last_included_index: header.last_included_index,
+                last_included_term: header.last_included_term,
+                snapshot,
+            })
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -205,14 +299,14 @@ impl RequestListener {
 }
 
 fn carries_leader_hint(tag: u8) -> bool {
-    matches!(tag, 0x12 | 0x14 | 0x16..=0x18)
+    matches!(tag, 0x12 | INSTALL_SNAPSHOT_TAG | 0x16..=0x18)
 }
 
 pub(crate) fn read_frame_for_listener<F>(
     stream: &mut TcpStream,
     listener: RequestListener,
     mut on_leader_hint: F,
-) -> io::Result<Message>
+) -> io::Result<ReceivedFrame>
 where
     F: FnMut(u64, u64),
 {
@@ -231,6 +325,9 @@ where
             "message type is unavailable on this listener",
         ));
     }
+    if header[0] == INSTALL_SNAPSHOT_TAG && length < SNAPSHOT_HEADER_BYTES {
+        return Err(invalid("truncated snapshot frame header"));
+    }
     let has_leader_header = length >= header.len() && carries_leader_hint(header[0]);
     let payload = if has_leader_header {
         stream.read_exact(&mut header[1..])?;
@@ -238,11 +335,27 @@ where
         let leader_id = u64::from_be_bytes(header[9..17].try_into().unwrap());
         on_leader_hint(term, leader_id);
 
+        if header[0] == INSTALL_SNAPSHOT_TAG {
+            let mut tail = [0; SNAPSHOT_HEADER_BYTES - 17];
+            stream.read_exact(&mut tail)?;
+            let declared = u32::from_be_bytes(tail[16..20].try_into().unwrap()) as usize;
+            if declared != length - SNAPSHOT_HEADER_BYTES {
+                return Err(invalid("snapshot length does not match its frame"));
+            }
+            return Ok(ReceivedFrame::Snapshot(SnapshotFrame {
+                term,
+                leader_id,
+                last_included_index: u64::from_be_bytes(tail[..8].try_into().unwrap()),
+                last_included_term: u64::from_be_bytes(tail[8..16].try_into().unwrap()),
+                length: declared,
+            }));
+        }
+
         let mut payload = vec![0u8; length];
         payload[..header.len()].copy_from_slice(&header);
         let mut remaining = &mut payload[header.len()..];
         while !remaining.is_empty() {
-            let chunk_len = remaining.len().min(1024 * 1024);
+            let chunk_len = remaining.len().min(LEADER_PROGRESS_BYTES);
             stream.read_exact(&mut remaining[..chunk_len])?;
             remaining = &mut remaining[chunk_len..];
             on_leader_hint(term, leader_id);
@@ -254,7 +367,7 @@ where
         stream.read_exact(&mut payload[1..])?;
         payload
     };
-    decode_message(&payload)
+    decode_message(&payload).map(ReceivedFrame::Message)
 }
 
 fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
@@ -434,7 +547,7 @@ fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
             last_included_term,
             snapshot,
         } => {
-            encoder.byte(0x14);
+            encoder.byte(INSTALL_SNAPSHOT_TAG);
             encoder.u64(*term);
             encoder.u64(*leader_id);
             encoder.u64(*last_included_index);
@@ -632,7 +745,7 @@ fn decode_message(payload: &[u8]) -> io::Result<Message> {
             match_index: decoder.u64()?,
             conflict_index: decoder.u64()?,
         },
-        0x14 => Message::InstallSnapshot {
+        INSTALL_SNAPSHOT_TAG => Message::InstallSnapshot {
             term: decoder.u64()?,
             leader_id: decoder.u64()?,
             last_included_index: decoder.u64()?,
@@ -969,6 +1082,59 @@ mod message_tests {
             }
             _ => panic!("decoded a different response type"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_snapshot_matches_legacy_wire_bytes_and_leaves_the_next_frame() -> io::Result<()> {
+        let body = vec![43; LEADER_PROGRESS_BYTES + 19];
+        let header = SnapshotFrame {
+            term: 7,
+            leader_id: 2,
+            last_included_index: 512,
+            last_included_term: 6,
+            length: body.len(),
+        };
+        let mut streamed = Vec::new();
+        write_snapshot_frame(&mut streamed, header, &mut body.as_slice())?;
+        let legacy = encode_message(&Message::InstallSnapshot {
+            term: header.term,
+            leader_id: header.leader_id,
+            last_included_index: header.last_included_index,
+            last_included_term: header.last_included_term,
+            snapshot: body.clone(),
+        })?;
+        assert_eq!(streamed[..4], frame_length(legacy.len())?);
+        assert_eq!(streamed[4..], legacy);
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let sender = thread::spawn(move || -> io::Result<()> {
+            let mut stream = TcpStream::connect(address)?;
+            stream.write_all(&streamed)?;
+            write_frame(&mut stream, &Message::Client(ClientRequest::Ping))
+        });
+        let (mut stream, _) = listener.accept()?;
+        let mut hints = Vec::new();
+        let frame =
+            read_frame_for_listener(&mut stream, RequestListener::Shared, |term, leader| {
+                hints.push((term, leader));
+            })?;
+        let ReceivedFrame::Snapshot(decoded) = frame else {
+            panic!("expected snapshot header");
+        };
+        assert_eq!(decoded, header);
+        assert_eq!(hints, vec![(7, 2)]);
+        let mut received = Vec::new();
+        let mut progress = 0;
+        decoded.copy_body(&mut stream, &mut received, || progress += 1)?;
+        assert_eq!(progress, 2);
+        assert_eq!(received, body);
+        assert_eq!(
+            read_frame(&mut stream)?,
+            Message::Client(ClientRequest::Ping)
+        );
+        sender.join().expect("sender panicked")?;
         Ok(())
     }
 

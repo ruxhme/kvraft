@@ -1,7 +1,7 @@
 use crate::directory_lock::DirectoryLock;
 use crate::protocol::{
-    ClientRequest, ClientResult, MAX_FRAME_BYTES, Message, RequestListener, read_frame,
-    read_frame_for_listener, write_frame,
+    ClientRequest, ClientResult, MAX_FRAME_BYTES, Message, ReceivedFrame, RequestListener,
+    SnapshotFrame, read_frame, read_frame_for_listener, write_frame, write_snapshot_frame,
 };
 use crate::storage::codec::{Crc32, MAX_RECORD_BYTES, crc32, invalid};
 use crate::storage::{Store, StoreOptions};
@@ -604,19 +604,6 @@ fn snapshot_base(bytes: &[u8]) -> io::Result<(u64, u64)> {
     Ok((index, term))
 }
 
-fn snapshot_header(bytes: &[u8]) -> io::Result<(u64, u64)> {
-    if !(MIN_SNAPSHOT_BYTES..=MAX_SNAPSHOT_BYTES).contains(&bytes.len()) {
-        return Err(invalid("invalid or oversized Raft snapshot"));
-    }
-    let base = snapshot_base(bytes)?;
-    let checksum_offset = bytes.len() - 4;
-    let checksum = u32::from_be_bytes(bytes[checksum_offset..].try_into().unwrap());
-    if crc32(&bytes[..checksum_offset]) != checksum {
-        return Err(invalid("Raft snapshot checksum mismatch"));
-    }
-    Ok(base)
-}
-
 struct SnapshotSource {
     file: File,
     len: u64,
@@ -677,7 +664,11 @@ fn decode_snapshot(bytes: Vec<u8>) -> io::Result<Snapshot> {
 }
 
 fn discard_interrupted_snapshot_staging(directory: &Path) -> io::Result<()> {
-    for name in ["raft.snapshot.installing", "raft.snapshot.tmp"] {
+    for name in [
+        "raft.snapshot.installing",
+        "raft.snapshot.single",
+        "raft.snapshot.tmp",
+    ] {
         match fs::remove_file(directory.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -694,9 +685,11 @@ struct StagedSnapshot {
 struct SnapshotInstallActivity<'a>(&'a AtomicBool);
 
 impl<'a> SnapshotInstallActivity<'a> {
-    fn new(active: &'a AtomicBool) -> Self {
-        active.store(true, Ordering::Release);
-        Self(active)
+    fn try_begin(active: &'a AtomicBool) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(active))
     }
 }
 
@@ -709,14 +702,12 @@ impl Drop for SnapshotInstallActivity<'_> {
 impl StagedSnapshot {
     #[cfg(test)]
     fn write(directory: &Path, snapshot: &Snapshot) -> io::Result<Self> {
-        Self::create(directory, |file| file.write_all(&snapshot.bytes))
+        Self::create(directory.join("raft.snapshot.tmp"), |file| {
+            file.write_all(&snapshot.bytes)
+        })
     }
 
-    fn create(
-        directory: &Path,
-        write: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<Self> {
-        let path = directory.join("raft.snapshot.tmp");
+    fn create(path: PathBuf, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<Self> {
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -738,7 +729,7 @@ impl StagedSnapshot {
         membership: Option<&Membership>,
         byte_limit: usize,
     ) -> io::Result<Self> {
-        Self::create(directory, |file| {
+        Self::create(directory.join("raft.snapshot.tmp"), |file| {
             write_snapshot(file, base, sessions, membership, byte_limit, |write_row| {
                 store.visit_range(b"", None, |key, value| {
                     write_row(&key, &value)?;
@@ -1197,6 +1188,7 @@ pub struct RaftNode {
     fatal_error: Mutex<Option<String>>,
     snapshot_retry_at: AtomicU64,
     incoming_snapshot: Mutex<Option<IncomingSnapshot>>,
+    single_snapshot_receive: Mutex<()>,
     client_pool: ConnectionPool,
     peer_pool: Option<ConnectionPool>,
     _directory_lock: DirectoryLock,
@@ -1429,6 +1421,7 @@ impl RaftNode {
             fatal_error: Mutex::new(None),
             snapshot_retry_at: AtomicU64::new(0),
             incoming_snapshot: Mutex::new(None),
+            single_snapshot_receive: Mutex::new(()),
             client_pool: ConnectionPool::new(connection_workers),
             peer_pool: peer_workers.map(ConnectionPool::new),
             _directory_lock: directory_lock,
@@ -1711,10 +1704,17 @@ impl RaftNode {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         loop {
-            let message = match read_frame_for_listener(&mut stream, kind, |term, leader_id| {
+            let response = read_frame_for_listener(&mut stream, kind, |term, leader_id| {
                 let _ = self.accept_snapshot_transfer_leader(term, leader_id);
-            }) {
-                Ok(message) => message,
+            })
+            .and_then(|frame| match frame {
+                ReceivedFrame::Message(message) => Ok(self.handle_message(message)),
+                ReceivedFrame::Snapshot(header) => {
+                    self.receive_single_snapshot(header, &mut stream)
+                }
+            });
+            let response = match response {
+                Ok(response) => response,
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -1728,7 +1728,6 @@ impl RaftNode {
                     break;
                 }
             };
-            let response = self.handle_message(message);
             if write_frame(&mut stream, &response).is_err() {
                 break;
             }
@@ -1827,11 +1826,6 @@ impl RaftNode {
                     match_index: 0,
                     conflict_index: core.base_index.saturating_add(1),
                 },
-                Message::InstallSnapshot { .. } => Message::InstallSnapshotResponse {
-                    term: core.current_term,
-                    success: false,
-                    match_index: core.base_index,
-                },
                 Message::InstallSnapshotBegin { .. }
                 | Message::InstallSnapshotChunk { .. }
                 | Message::InstallSnapshotFinish { .. } => Message::InstallSnapshotChunkResponse {
@@ -1909,35 +1903,6 @@ impl RaftNode {
                     success,
                     match_index,
                     conflict_index,
-                }
-            }
-            Message::InstallSnapshot {
-                term,
-                leader_id,
-                last_included_index,
-                last_included_term,
-                snapshot,
-            } => {
-                let (term, success, match_index) = self
-                    .handle_install_snapshot(
-                        term,
-                        leader_id,
-                        last_included_index,
-                        last_included_term,
-                        snapshot,
-                    )
-                    .unwrap_or_else(|error| {
-                        eprintln!("node {} snapshot install error: {error}", self.id);
-                        let core = self
-                            .core
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        (core.current_term, false, core.base_index)
-                    });
-                Message::InstallSnapshotResponse {
-                    term,
-                    success,
-                    match_index,
                 }
             }
             Message::InstallSnapshotBegin {
@@ -2544,7 +2509,11 @@ impl RaftNode {
             {
                 return Ok((current_term, false, staged.next_offset));
             }
-            let install_activity = SnapshotInstallActivity::new(&self.snapshot_installing);
+            let Some(install_activity) =
+                SnapshotInstallActivity::try_begin(&self.snapshot_installing)
+            else {
+                return Ok((current_term, false, staged.next_offset));
+            };
             (
                 transfer.take().expect("snapshot transfer was checked"),
                 install_activity,
@@ -2590,35 +2559,69 @@ impl RaftNode {
         result
     }
 
-    fn handle_install_snapshot(
+    fn receive_single_snapshot(
         &self,
-        term: u64,
-        leader_id: u64,
-        last_included_index: u64,
-        last_included_term: u64,
-        bytes: Vec<u8>,
-    ) -> io::Result<(u64, bool, u64)> {
-        if leader_id == self.id || !self.peers.contains_key(&leader_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "InstallSnapshot sender is not a configured peer",
-            ));
+        header: SnapshotFrame,
+        reader: &mut impl Read,
+    ) -> io::Result<Message> {
+        let rejected = || {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            Message::InstallSnapshotResponse {
+                term: core.current_term,
+                success: false,
+                match_index: core.base_index,
+            }
+        };
+        let (_, accepted, _) =
+            self.accept_snapshot_transfer_leader(header.term, header.leader_id)?;
+        if !accepted || header.length < MIN_SNAPSHOT_BYTES {
+            header.copy_body(reader, &mut io::sink(), || {})?;
+            return Ok(rejected());
         }
-        let mut applied_state = self
-            .apply
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let staged = StagedSnapshot::create(&self.data_dir, move |file| file.write_all(&bytes))?;
-        let snapshot = SnapshotReader::open(&staged.path)?
-            .ok_or_else(|| invalid("staged Raft snapshot disappeared"))?;
-        self.install_staged_snapshot(
-            term,
-            leader_id,
-            (last_included_index, last_included_term),
-            snapshot,
-            &staged.path,
-            &mut applied_state,
-        )
+        let _receiving = match self.single_snapshot_receive.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                header.copy_body(reader, &mut io::sink(), || {})?;
+                return Ok(rejected());
+            }
+        };
+        // Network reads own the staging slot, while application can continue.
+        let mut install_activity = None;
+        let staged = StagedSnapshot::create(self.data_dir.join("raft.snapshot.single"), |file| {
+            header.copy_body(reader, file, || {
+                let _ = self.accept_snapshot_transfer_leader(header.term, header.leader_id);
+            })?;
+            install_activity = SnapshotInstallActivity::try_begin(&self.snapshot_installing);
+            Ok(())
+        })?;
+        let Some(_install_activity) = install_activity else {
+            return Ok(rejected());
+        };
+        let result = (|| {
+            let snapshot = SnapshotReader::open(&staged.path)?
+                .ok_or_else(|| invalid("staged Raft snapshot disappeared"))?;
+            let mut applied_state = self.apply.lock().unwrap_or_else(|p| p.into_inner());
+            self.install_staged_snapshot(
+                header.term,
+                header.leader_id,
+                (header.last_included_index, header.last_included_term),
+                snapshot,
+                &staged.path,
+                &mut applied_state,
+            )
+        })();
+        match result {
+            Ok((term, success, match_index)) => Ok(Message::InstallSnapshotResponse {
+                term,
+                success,
+                match_index,
+            }),
+            Err(error) => {
+                eprintln!("node {} snapshot install error: {error}", self.id);
+                Ok(rejected())
+            }
+        }
     }
 
     fn install_staged_snapshot(
@@ -2745,6 +2748,7 @@ impl RaftNode {
             return Err(error);
         }
         applied_state.sessions = snapshot.sessions;
+        core.election_deadline = Instant::now() + election_timeout(self.id);
         self.replication.applied.notify_all();
         Ok((core.current_term, true, core.base_index))
     }
@@ -3810,8 +3814,8 @@ impl RaftNode {
             last_included_term,
         )
         .inspect_err(log_snapshot_error)?;
+        source.validate_checksum().inspect_err(log_snapshot_error)?;
         if source.len > snapshot_frame_limit_bytes() as u64 {
-            source.validate_checksum().inspect_err(log_snapshot_error)?;
             return self.peer_rpc_chunked_snapshot(
                 peer_id,
                 address,
@@ -3821,23 +3825,23 @@ impl RaftNode {
                 source,
             );
         }
-        let mut snapshot = vec![0; source.len as usize];
-        source
-            .file
-            .read_exact(&mut snapshot)
-            .inspect_err(log_snapshot_error)?;
-        snapshot_header(&snapshot).inspect_err(log_snapshot_error)?;
-        self.peer_rpc(
-            peer_id,
-            address,
-            &Message::InstallSnapshot {
-                term,
-                leader_id: self.id,
-                last_included_index,
-                last_included_term,
-                snapshot,
-            },
-        )
+        let header = SnapshotFrame {
+            term,
+            leader_id: self.id,
+            last_included_index,
+            last_included_term,
+            length: source.len as usize,
+        };
+        let timeout = if header.length <= SNAPSHOT_CHUNK_BYTES {
+            SMALL_SNAPSHOT_RPC_TIMEOUT
+        } else {
+            Duration::from_secs(30)
+        };
+        self.peer_exchange(peer_id, address, timeout, |stream| {
+            // Retry on a new connection from the same immutable file generation.
+            source.file.rewind()?;
+            write_snapshot_frame(stream, header, &mut source.file)
+        })
     }
 
     fn peer_rpc_chunked_snapshot(
@@ -3959,13 +3963,10 @@ impl RaftNode {
 
     fn peer_rpc(&self, peer_id: u64, address: &str, message: &Message) -> io::Result<Message> {
         let timeout = match message {
-            Message::InstallSnapshot { snapshot, .. } if snapshot.len() <= SNAPSHOT_CHUNK_BYTES => {
-                SMALL_SNAPSHOT_RPC_TIMEOUT
-            }
             Message::InstallSnapshotBegin { .. } => SMALL_SNAPSHOT_RPC_TIMEOUT,
-            Message::InstallSnapshot { .. }
-            | Message::InstallSnapshotChunk { .. }
-            | Message::InstallSnapshotFinish { .. } => Duration::from_secs(30),
+            Message::InstallSnapshotChunk { .. } | Message::InstallSnapshotFinish { .. } => {
+                Duration::from_secs(30)
+            }
             Message::AppendEntries { entries, .. }
                 if entries.iter().any(|entry| {
                     command_encoded_len(&entry.command).is_ok_and(|length| length > 1024 * 1024)
@@ -3975,6 +3976,18 @@ impl RaftNode {
             }
             _ => Duration::from_millis(350),
         };
+        self.peer_exchange(peer_id, address, timeout, |stream| {
+            write_frame(stream, message)
+        })
+    }
+
+    fn peer_exchange(
+        &self,
+        peer_id: u64,
+        address: &str,
+        timeout: Duration,
+        mut write_request: impl FnMut(&mut TcpStream) -> io::Result<()>,
+    ) -> io::Result<Message> {
         let connection = self.peer_connections.get(&peer_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3996,7 +4009,14 @@ impl RaftNode {
             stream.set_write_timeout(Some(timeout))?;
             let result = {
                 let stream = connection.as_mut().expect("peer stream initialized");
-                write_frame(stream, message).and_then(|()| read_frame(stream))
+                write_request(stream).and_then(|()| {
+                    match read_frame_for_listener(stream, RequestListener::Shared, |_, _| {})? {
+                        ReceivedFrame::Message(response) => Ok(response),
+                        ReceivedFrame::Snapshot(_) => {
+                            Err(invalid("peer returned a snapshot request"))
+                        }
+                    }
+                })
             };
             match result {
                 Ok(response) => {
@@ -5438,6 +5458,7 @@ mod applied_checkpoint_tests {
             fatal_error: Mutex::new(None),
             snapshot_retry_at: AtomicU64::new(0),
             incoming_snapshot: Mutex::new(None),
+            single_snapshot_receive: Mutex::new(()),
             client_pool: ConnectionPool::new(DEFAULT_CONNECTION_WORKERS),
             peer_pool: None,
         };
@@ -5449,10 +5470,30 @@ mod applied_checkpoint_tests {
                 (b"z".to_vec(), b"last".to_vec()),
             ],
         )?;
+        let header = SnapshotFrame {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 64,
+            last_included_term: 1,
+            length: snapshot.bytes.len(),
+        };
+        let mut partial = &snapshot.bytes[..snapshot.bytes.len() - 1];
+        let error = node
+            .receive_single_snapshot(header, &mut partial)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!directory.join("raft.snapshot.single").exists());
+        assert!(!directory.join("raft.snapshot").exists());
+        assert_eq!(node.store.get(b"stale")?, Some(b"must disappear".to_vec()));
         assert_eq!(
-            node.handle_install_snapshot(2, 1, 64, 1, snapshot.bytes)?,
-            (2, true, 64)
+            node.receive_single_snapshot(header, &mut snapshot.bytes.as_slice())?,
+            Message::InstallSnapshotResponse {
+                term: 2,
+                success: true,
+                match_index: 64,
+            }
         );
+        assert!(!directory.join("raft.snapshot.single").exists());
         assert_eq!(node.store.get(b"stale")?, None);
         assert_eq!(node.store.get(b"kept")?, Some(b"snapshot-value".to_vec()));
         drop(node);
@@ -5522,6 +5563,7 @@ mod applied_checkpoint_tests {
             fatal_error: Mutex::new(None),
             snapshot_retry_at: AtomicU64::new(0),
             incoming_snapshot: Mutex::new(None),
+            single_snapshot_receive: Mutex::new(()),
             client_pool: ConnectionPool::new(DEFAULT_CONNECTION_WORKERS),
             peer_pool: None,
         };
@@ -5685,6 +5727,7 @@ mod applied_checkpoint_tests {
             fatal_error: Mutex::new(None),
             snapshot_retry_at: AtomicU64::new(0),
             incoming_snapshot: Mutex::new(None),
+            single_snapshot_receive: Mutex::new(()),
             client_pool: ConnectionPool::new(DEFAULT_CONNECTION_WORKERS),
             peer_pool: None,
         };
@@ -5737,6 +5780,7 @@ mod applied_checkpoint_tests {
             fatal_error: Mutex::new(None),
             snapshot_retry_at: AtomicU64::new(0),
             incoming_snapshot: Mutex::new(None),
+            single_snapshot_receive: Mutex::new(()),
             client_pool: ConnectionPool::new(DEFAULT_CONNECTION_WORKERS),
             peer_pool: None,
         });
@@ -5774,11 +5818,20 @@ mod applied_checkpoint_tests {
         let server = thread::spawn(move || -> io::Result<Vec<u64>> {
             let (mut stream, _) = listener.accept()?;
             let mut offsets = Vec::new();
-            while let Ok(message) = read_frame(&mut stream) {
-                if let Message::InstallSnapshotChunk { offset, .. } = &message {
-                    offsets.push(*offset);
-                }
-                let response = server_follower.handle_message(message);
+            while let Ok(frame) =
+                read_frame_for_listener(&mut stream, RequestListener::Peer, |_, _| {})
+            {
+                let response = match frame {
+                    ReceivedFrame::Message(message) => {
+                        if let Message::InstallSnapshotChunk { offset, .. } = &message {
+                            offsets.push(*offset);
+                        }
+                        server_follower.handle_message(message)
+                    }
+                    ReceivedFrame::Snapshot(header) => {
+                        server_follower.receive_single_snapshot(header, &mut stream)?
+                    }
+                };
                 write_frame(&mut stream, &response)?;
             }
             Ok(offsets)
@@ -5879,6 +5932,7 @@ mod applied_checkpoint_tests {
             fatal_error: Mutex::new(None),
             snapshot_retry_at: AtomicU64::new(0),
             incoming_snapshot: Mutex::new(None),
+            single_snapshot_receive: Mutex::new(()),
             client_pool: ConnectionPool::new(DEFAULT_CONNECTION_WORKERS),
             peer_pool: None,
         };
@@ -5990,6 +6044,7 @@ mod applied_checkpoint_tests {
             fatal_error: Mutex::new(None),
             snapshot_retry_at: AtomicU64::new(0),
             incoming_snapshot: Mutex::new(None),
+            single_snapshot_receive: Mutex::new(()),
             client_pool: ConnectionPool::new(DEFAULT_CONNECTION_WORKERS),
             peer_pool: None,
         };
