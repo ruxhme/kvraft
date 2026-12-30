@@ -675,3 +675,14 @@ The test loaded 1,536 distinct 64 KiB values through eight clients on a single A
 | v0.1.1 B | 122.3 MiB | 308.5 MiB | 188.74 ms |
 
 Each run produced the same 100,698,660-byte snapshot. The node was killed after publication, and the v0.1.1 executable reopened the directory and verified all 1,536 values in each run. The RSS samples cover local creation. Startup recovery and follower installation have separate memory costs. [Snapshot design](architecture.md#raft-state-and-protocol)
+
+### Streaming snapshot recovery and follower installation
+
+Both builds recovered or installed a 100,698,660-byte snapshot of 1,536 distinct 64 KiB values. Startup samples reopened identical node directories and measured from process launch through leader readiness on a single node. Follower samples started an empty third replica after the other two had elected a leader. They measured through snapshot application on that replica. Each measurement used macOS process RSS sampling, the blocking WAL, and an Apple M2 with macOS 27.3. Each mode ran in baseline, streaming, streaming, baseline order.
+
+| Mode | Baseline highest sampled RSS | Streaming highest sampled RSS | Baseline elapsed | Streaming elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Startup recovery | 292.2–292.7 MiB | 7.8 MiB | 1.17–1.19 s | 0.94–1.21 s |
+| Chunked follower installation | 292.7–295.1 MiB | 8.8–9.7 MiB | 0.49–1.62 s | 0.34–1.43 s |
+
+Every sample verified all 1,536 values. The followers installed byte-identical snapshots. In one streaming run, the original leader was killed after the third replica joined. The replacement acknowledged another write, and the third replica verified that write and the full fixture after restarting. Elapsed times include election or transfer and vary between samples. The single-frame receive path continues to buffer its message before staging. [Raw samples](verification/snapshot-recovery-memory.json) · [Snapshot design](architecture.md#raft-state-and-protocol)

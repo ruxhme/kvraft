@@ -1,6 +1,7 @@
 use super::codec::{
     Record, encode_record_into, invalid, read_block_record, read_record_ref, read_record_sequential,
 };
+use std::borrow::Borrow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -202,6 +203,20 @@ impl Sstable {
         level: u32,
         entries: &[(Vec<u8>, Record)],
     ) -> io::Result<Self> {
+        Self::create_from_records(
+            directory,
+            id,
+            level,
+            entries.iter().map(|(_, record)| Ok(record)),
+        )
+    }
+
+    pub(super) fn create_from_records(
+        directory: &Path,
+        id: u64,
+        level: u32,
+        entries: impl ExactSizeIterator<Item = io::Result<impl Borrow<Record>>>,
+    ) -> io::Result<Self> {
         let final_path = table_path(directory, id, level);
         let temporary_path = directory.join(format!("table-{id:020}.tmp"));
         let mut bloom = vec![0u8; bloom_size(entries.len())];
@@ -222,7 +237,10 @@ impl Sstable {
 
             let mut data_offset = HEADER_LEN;
             let mut frame = Vec::new();
-            for (key, record) in entries {
+            for record in entries {
+                let record = record?;
+                let record = record.borrow();
+                let key = &record.key;
                 frame.clear();
                 encode_record_into(record, &mut frame)?;
                 if layout.push(frame.len() as u64, INDEX_STRIDE, false) {

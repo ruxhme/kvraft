@@ -1103,7 +1103,15 @@ impl Store {
             }
             previous_key = Some(key);
         }
+        self.replace_with_snapshot_rows(entries.iter().cloned().map(Ok))
+    }
 
+    /// The caller validates the snapshot's sorted, unique keys and record limits.
+    /// Iterator errors leave the previous manifest and WAL contents recoverable.
+    pub(crate) fn replace_with_snapshot_rows(
+        &self,
+        entries: impl ExactSizeIterator<Item = io::Result<(Vec<u8>, Vec<u8>)>>,
+    ) -> io::Result<()> {
         self.flush()?;
         let _barrier = self
             .write_barrier
@@ -1124,25 +1132,20 @@ impl Store {
         let checkpoint = self
             .sequence
             .load(Ordering::Acquire)
-            .max(u64::from(!entries.is_empty()));
-        let records = entries
-            .iter()
-            .map(|(key, value)| {
-                (
-                    key.clone(),
-                    Record {
-                        sequence: checkpoint,
-                        key: key.clone(),
-                        value: Some(value.clone()),
-                    },
-                )
+            .max(u64::from(entries.len() != 0));
+        let records = entries.map(|row| {
+            let (key, value) = row?;
+            Ok(Record {
+                sequence: checkpoint,
+                key,
+                value: Some(value),
             })
-            .collect::<Vec<_>>();
-        let table = Arc::new(Sstable::create(
+        });
+        let table = Arc::new(Sstable::create_from_records(
             &self.directory,
             state.allocate_table_id()?,
             1,
-            &records,
+            records,
         )?);
 
         // Switch to a fresh active segment before publishing the manifest. If
@@ -2370,6 +2373,40 @@ mod manifest_recovery_tests {
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].level, 2);
         drop(tables);
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_snapshot_stream_keeps_the_published_store() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("kvraft-snapshot-stream-{}", std::process::id()));
+        let store = Store::open(&path, StoreOptions::default())?;
+        store.put(b"original", b"committed")?;
+        store.flush()?;
+        let manifest = fs::read(path.join("MANIFEST"))?;
+        let rows = [
+            Ok((b"replacement".to_vec(), b"unpublished".to_vec())),
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "missing snapshot row",
+            )),
+        ];
+        let error = store
+            .replace_with_snapshot_rows(rows.into_iter())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(fs::read(path.join("MANIFEST"))?, manifest);
+        assert_eq!(store.get(b"replacement")?, None);
+        drop(store);
+
+        let store = Store::open(&path, StoreOptions::default())?;
+        assert_eq!(
+            store.get(b"original")?.as_deref(),
+            Some(b"committed".as_slice())
+        );
+        assert_eq!(store.get(b"replacement")?, None);
+        drop(store);
         fs::remove_dir_all(path)?;
         Ok(())
     }

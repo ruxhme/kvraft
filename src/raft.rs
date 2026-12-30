@@ -18,12 +18,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod membership;
 mod session;
+mod snapshot;
 pub use membership::Voters;
 use membership::{
     Membership, check_addresses, configuration_size, decode_configuration, encode_configuration,
     load_or_create_bootstrap,
 };
-use session::{MAX_SESSIONS, Outcome, SESSION_BYTES, Session, SessionChanges, Sessions};
+#[cfg(test)]
+use session::Session;
+use session::{MAX_SESSIONS, Outcome, SESSION_BYTES, SessionChanges, Sessions};
+use snapshot::SnapshotReader;
 
 const STATE_MAGIC: &[u8; 8] = b"P3RAFT01";
 const APPLIED_MAGIC: &[u8; 8] = b"P3APPL01";
@@ -346,6 +350,7 @@ struct RaftPersistence {
     log_entries_synced: u64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     last_included_index: u64,
@@ -382,7 +387,7 @@ type OpenRaftResult = (
     u64,
     u64,
     Vec<LogEntry>,
-    Option<Snapshot>,
+    Option<SnapshotReader>,
 );
 
 fn last_log_index(base_index: u64, log: &[LogEntry]) -> u64 {
@@ -657,117 +662,18 @@ fn read_snapshot_checksum(reader: &mut impl Read, mut len: u64) -> io::Result<u3
     Ok(checksum.finish())
 }
 
+#[cfg(test)]
 fn decode_snapshot(bytes: Vec<u8>) -> io::Result<Snapshot> {
-    let (last_included_index, last_included_term) = snapshot_header(&bytes)?;
-    let checksum_offset = bytes.len() - 4;
-    let mut decoder = StateDecoder {
-        bytes: &bytes[..checksum_offset],
-        position: 8,
-    };
-    let _ = decoder.u64()?;
-    let _ = decoder.u64()?;
-    let count = decoder.u64()?;
-    if count > MAX_SNAPSHOT_ENTRIES as u64
-        || count > (checksum_offset.saturating_sub(decoder.position) / 8) as u64
-    {
-        return Err(invalid("Raft snapshot key count exceeds its payload"));
-    }
-    let mut entries = Vec::with_capacity(count as usize);
-    let mut previous_key: Option<Vec<u8>> = None;
-    for _ in 0..count {
-        let key = decoder.bytes()?;
-        let value = decoder.bytes()?;
-        if key.is_empty()
-            || previous_key
-                .as_ref()
-                .is_some_and(|previous| previous.as_slice() >= key.as_slice())
-        {
-            return Err(invalid(
-                "Raft snapshot keys are empty, duplicated, or out of order",
-            ));
-        }
-        if 17usize
-            .checked_add(key.len())
-            .and_then(|size| size.checked_add(value.len()))
-            .is_none_or(|size| size > MAX_RECORD_BYTES)
-        {
-            return Err(invalid("Raft snapshot record exceeds the storage limit"));
-        }
-        previous_key = Some(key.clone());
-        entries.push((key, value));
-    }
-    let has_membership = &bytes[..8] == MEMBERSHIP_SNAPSHOT_MAGIC;
-    let membership = if has_membership {
-        let index = decoder.u64()?;
-        if index == 0 || index > last_included_index {
-            return Err(invalid(
-                "Raft snapshot configuration index is outside its committed prefix",
-            ));
-        }
-        let (voters, outgoing) = decode_configuration(&decoder.bytes()?)?;
-        Some(Membership {
-            index,
-            voters,
-            outgoing,
-        })
-    } else {
-        None
-    };
-    let mut sessions = Sessions::new();
-    if has_membership || &bytes[..8] == SESSION_SNAPSHOT_MAGIC {
-        let count = decoder.u64()?;
-        if (!has_membership && count == 0)
-            || count > MAX_SESSIONS as u64
-            || checksum_offset - decoder.position != count as usize * SESSION_BYTES
-        {
-            return Err(invalid("Raft snapshot has an invalid client session count"));
-        }
-        for _ in 0..count {
-            let id = decoder.u128()?;
-            let sequence = decoder.u64()?;
-            let index = decoder.u64()?;
-            let digest = decoder.take(32)?.try_into().unwrap();
-            if id == 0
-                || sequence == 0
-                || index == 0
-                || index > last_included_index
-                || sessions
-                    .last_key_value()
-                    .is_some_and(|(&previous, _)| id <= previous)
-            {
-                return Err(invalid("Raft snapshot has invalid client session metadata"));
-            }
-            sessions.insert(
-                id,
-                Session {
-                    sequence,
-                    index,
-                    digest,
-                },
-            );
-        }
-    }
-    if decoder.position != checksum_offset {
-        return Err(invalid("Raft snapshot has trailing bytes"));
-    }
+    let mut reader = SnapshotReader::new(io::Cursor::new(&bytes), bytes.len() as u64)?;
+    let entries = reader.rows()?.collect::<io::Result<_>>()?;
     Ok(Snapshot {
-        last_included_index,
-        last_included_term,
+        last_included_index: reader.last_included_index,
+        last_included_term: reader.last_included_term,
         entries,
-        sessions,
-        membership,
+        sessions: reader.sessions,
+        membership: reader.membership,
         bytes,
     })
-}
-
-fn read_snapshot(path: &Path) -> io::Result<Option<Snapshot>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    if fs::metadata(path)?.len() > MAX_SNAPSHOT_BYTES as u64 {
-        return Err(invalid("Raft snapshot exceeds the configured size limit"));
-    }
-    decode_snapshot(fs::read(path)?).map(Some)
 }
 
 fn discard_interrupted_snapshot_staging(directory: &Path) -> io::Result<()> {
@@ -801,6 +707,7 @@ impl Drop for SnapshotInstallActivity<'_> {
 }
 
 impl StagedSnapshot {
+    #[cfg(test)]
     fn write(directory: &Path, snapshot: &Snapshot) -> io::Result<Self> {
         Self::create(directory, |file| file.write_all(&snapshot.bytes))
     }
@@ -906,7 +813,7 @@ impl RaftPersistence {
         let meta_path = directory.join("raft.meta");
         let log_path = directory.join("raft.log");
         let legacy_path = directory.join("raft.state");
-        let snapshot = read_snapshot(&directory.join("raft.snapshot"))?;
+        let snapshot = SnapshotReader::open(&directory.join("raft.snapshot"))?;
         let (term, vote, entries, legacy_migration) =
             if !meta_path.exists() && !log_path.exists() && legacy_path.exists() {
                 let (term, vote, entries) = load_state(&legacy_path)?;
@@ -1438,8 +1345,8 @@ impl RaftNode {
             validate_membership_suffix(base_membership.clone(), base_index, &log, known)?;
         let store = Store::open(config.data_dir.join("kv"), config.store_options)?;
         let mut sessions = Sessions::new();
-        let last_applied = if let Some(snapshot) = snapshot {
-            store.replace_with_snapshot(&snapshot.entries)?;
+        let last_applied = if let Some(mut snapshot) = snapshot {
+            store.replace_with_snapshot_rows(snapshot.rows()?)?;
             sessions = snapshot.sessions;
             snapshot.last_included_index
         } else {
@@ -2644,36 +2551,30 @@ impl RaftNode {
             )
         };
 
-        let total_bytes = usize::try_from(incoming.total_bytes)
-            .map_err(|_| invalid("snapshot transfer length does not fit memory"))?;
         let result = (|| {
-            let file = incoming.file.as_mut().expect("staging file is open");
-            file.sync_all()?;
-            file.seek(SeekFrom::Start(0))?;
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(total_bytes).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!("snapshot allocation failed: {error}"),
-                )
-            })?;
-            file.read_to_end(&mut bytes)?;
-            if bytes.len() != total_bytes {
-                return Err(invalid("snapshot transfer staging file is truncated"));
+            let file = incoming.file.take().expect("staging file is open");
+            if file.metadata()?.len() != incoming.total_bytes {
+                return Err(invalid("snapshot transfer staging file length changed"));
             }
-
-            let (installed_term, installed, match_index) = self.handle_install_snapshot(
+            file.sync_all()?;
+            let snapshot = SnapshotReader::new(file, incoming.total_bytes)?;
+            let mut applied_state = self
+                .apply
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (installed_term, installed, match_index) = self.install_staged_snapshot(
                 term,
                 leader_id,
-                last_included_index,
-                last_included_term,
-                bytes,
+                (last_included_index, last_included_term),
+                snapshot,
+                &incoming.path,
+                &mut applied_state,
             )?;
             Ok((
                 installed_term,
                 installed,
                 if installed {
-                    total_bytes as u64
+                    incoming.total_bytes
                 } else {
                     match_index
                 },
@@ -2703,20 +2604,37 @@ impl RaftNode {
                 "InstallSnapshot sender is not a configured peer",
             ));
         }
-        let snapshot = decode_snapshot(bytes)?;
-        if snapshot.last_included_index != last_included_index
-            || snapshot.last_included_term != last_included_term
-        {
-            return Err(invalid(
-                "InstallSnapshot metadata does not match its payload",
-            ));
-        }
-
         let mut applied_state = self
             .apply
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let staged = StagedSnapshot::write(&self.data_dir, &snapshot)?;
+        let staged = StagedSnapshot::create(&self.data_dir, move |file| file.write_all(&bytes))?;
+        let snapshot = SnapshotReader::open(&staged.path)?
+            .ok_or_else(|| invalid("staged Raft snapshot disappeared"))?;
+        self.install_staged_snapshot(
+            term,
+            leader_id,
+            (last_included_index, last_included_term),
+            snapshot,
+            &staged.path,
+            &mut applied_state,
+        )
+    }
+
+    fn install_staged_snapshot(
+        &self,
+        term: u64,
+        leader_id: u64,
+        base: (u64, u64),
+        mut snapshot: SnapshotReader,
+        staged_path: &Path,
+        applied_state: &mut AppliedState,
+    ) -> io::Result<(u64, bool, u64)> {
+        if (snapshot.last_included_index, snapshot.last_included_term) != base {
+            return Err(invalid(
+                "InstallSnapshot metadata does not match its payload",
+            ));
+        }
         let mut core = self
             .core
             .lock()
@@ -2790,11 +2708,7 @@ impl RaftNode {
             .persistence
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .persist_staged_snapshot(
-                (snapshot.last_included_index, snapshot.last_included_term),
-                &suffix,
-                &staged.path,
-            )
+            .persist_staged_snapshot(base, &suffix, staged_path)
         {
             *self
                 .fatal_error
@@ -2813,7 +2727,10 @@ impl RaftNode {
         core.next_index.clear();
         core.match_index.clear();
 
-        if let Err(error) = self.store.replace_with_snapshot(&snapshot.entries) {
+        if let Err(error) = snapshot
+            .rows()
+            .and_then(|rows| self.store.replace_with_snapshot_rows(rows))
+        {
             *self
                 .fatal_error
                 .lock()
@@ -5153,7 +5070,20 @@ mod applied_checkpoint_tests {
         assert_eq!(base_index, 2);
         assert_eq!(base_term, 2);
         assert_eq!(suffix, entries[2..]);
-        assert_eq!(recovered_snapshot, Some(snapshot.clone()));
+        let mut recovered_snapshot = recovered_snapshot.expect("durable snapshot");
+        assert_eq!(
+            recovered_snapshot.last_included_index,
+            snapshot.last_included_index
+        );
+        assert_eq!(
+            recovered_snapshot.last_included_term,
+            snapshot.last_included_term
+        );
+        assert_eq!(
+            recovered_snapshot.rows()?.collect::<io::Result<Vec<_>>>()?,
+            snapshot.entries
+        );
+        drop(recovered_snapshot);
         drop(persistence);
 
         // Simulate a crash after publishing a snapshot whose index extends past
@@ -5170,7 +5100,12 @@ mod applied_checkpoint_tests {
         assert_eq!(base_index, 20);
         assert_eq!(base_term, 1);
         assert!(suffix.is_empty());
-        assert_eq!(recovered, Some(ahead));
+        let mut recovered = recovered.expect("durable snapshot");
+        assert_eq!(
+            recovered.rows()?.collect::<io::Result<Vec<_>>>()?,
+            ahead.entries
+        );
+        drop(recovered);
         drop(persistence);
         fs::remove_dir_all(directory)?;
         fs::remove_dir_all(interrupted)?;
@@ -5204,6 +5139,37 @@ mod applied_checkpoint_tests {
             .unwrap_err();
         assert!(error.to_string().contains("checksum"));
         drop(source);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_snapshot_cannot_advance_the_durable_journal() -> io::Result<()> {
+        let directory = test_directory("snapshot-invalid-recovery")?;
+        let (mut persistence, _, _, _, _, _, _) = RaftPersistence::open(&directory)?;
+        let entry = LogEntry {
+            term: 1,
+            command: Command::Noop,
+        };
+        persistence.persist(1, None, &[entry], None)?;
+        drop(persistence);
+        let log_path = directory.join("raft.log");
+        let original_log = fs::read(&log_path)?;
+
+        let mut snapshot = encode_snapshot(8, 1, vec![(b"k".to_vec(), b"v".to_vec())])?.bytes;
+        let value_length_offset = SNAPSHOT_PREFIX_BYTES + 8 + 4 + 1;
+        snapshot[value_length_offset..value_length_offset + 4]
+            .copy_from_slice(&100u32.to_be_bytes());
+        let trailer = snapshot.len() - 4;
+        let checksum = crc32(&snapshot[..trailer]);
+        snapshot[trailer..].copy_from_slice(&checksum.to_be_bytes());
+        fs::write(directory.join("raft.snapshot"), snapshot)?;
+
+        let result = RaftPersistence::open(&directory);
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("truncated Raft snapshot"))
+        );
+        assert_eq!(fs::read(log_path)?, original_log);
         fs::remove_dir_all(directory)?;
         Ok(())
     }
@@ -5277,10 +5243,11 @@ mod applied_checkpoint_tests {
             byte_limit,
         )?;
         assert_eq!(fs::metadata(&staged.path)?.len(), byte_limit as u64);
-        let snapshot = read_snapshot(&staged.path)?.expect("staged snapshot");
-        assert_eq!(snapshot.entries, expected);
+        let mut snapshot = SnapshotReader::open(&staged.path)?.expect("staged snapshot");
+        assert_eq!(snapshot.rows()?.collect::<io::Result<Vec<_>>>()?, expected);
         assert_eq!(snapshot.sessions, sessions);
         assert_eq!(snapshot.membership.as_ref(), Some(&membership));
+        drop(snapshot);
         let staged_path = staged.path.clone();
         drop(staged);
         assert!(!staged_path.exists());
@@ -5495,12 +5462,13 @@ mod applied_checkpoint_tests {
         assert_eq!(base_index, 64);
         assert_eq!(base_term, 1);
         assert!(suffix.is_empty());
-        let recovered = recovered.expect("installed snapshot is durable");
+        let mut recovered = recovered.expect("installed snapshot is durable");
         let store = Store::open(directory.join("kv"), StoreOptions::default())?;
-        store.replace_with_snapshot(&recovered.entries)?;
+        store.replace_with_snapshot_rows(recovered.rows()?)?;
         assert_eq!(store.get(b"stale")?, None);
         assert_eq!(store.get(b"kept")?, Some(b"snapshot-value".to_vec()));
         drop(store);
+        drop(recovered);
         drop(persistence);
         fs::remove_dir_all(directory)?;
         Ok(())
@@ -5927,7 +5895,7 @@ mod applied_checkpoint_tests {
         assert_eq!(base_index, DEFAULT_SNAPSHOT_LOG_THRESHOLD);
         assert_eq!(base_term, 1);
         assert!(suffix.is_empty());
-        assert_eq!(snapshot.unwrap().entries.len(), 0);
+        assert_eq!(snapshot.expect("durable snapshot").rows()?.len(), 0);
         drop(persistence);
         fs::remove_dir_all(directory)?;
         Ok(())
