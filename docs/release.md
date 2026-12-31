@@ -1,43 +1,41 @@
-# kvraft v0.1.2
+# kvraft v0.1.3
 
-This release streams Raft snapshots through creation, startup recovery, follower installation, and network transfer. kvraft is a Rust key-value store with Raft replication and a checksummed LSM engine.
+kvraft runs MemTable flushes and LSM compaction on separate workers. A flush can publish while an existing compaction continues, and the Level 0 high watermark bounds the backlog.
 
-## Changes since v0.1.1
+## Changes since v0.1.2
 
-- Local creation writes rows from the storage merge to a staging file and computes the checksum in bounded blocks.
-- Startup and follower installation validate the snapshot before advancing the journal. They stream the verified rows into a replacement SSTable. Completed chunked transfers publish their synced staging file directly.
-- Leaders and followers stream single-frame snapshot bodies in 64 KiB blocks using the existing wire format. A follower that loses a partial single-frame transfer discards it and retries from byte zero. A matching chunked transfer can still resume from its staged offset.
-- The mixed-workload harness can coordinate three separately managed replicas. Three Linux guests on one Mac passed leader process crashes and forced guest reboots. Physical-host failover and hardware power-loss validation are pending. [Linux guest results](benchmark-results.md#v011-failover-across-linux-vms)
+- Flush and compaction workers share a serialized manifest update. Compaction preserves SSTables published while a merge is running.
+- Compaction syncs each output file and syncs their shared directory before publishing the manifest. The background worker releases the storage state lock before retiring compaction inputs.
+- SSTable creation buffers large writes and reuses the index it builds. WAL rotation skips the extra sync of the drained segment. Cleanup relies on the durable manifest and WAL checkpoint to recover safely if retired files reappear after a crash.
+- Crash recovery tests cover promotion with multiple output files and errors during manifest publication. [Storage architecture](architecture.md#storage-engine)
 
-kvraft reads snapshot versions 1–3 and caps serialized snapshots at 256 MiB. The mixed-version tests completed a single-frame transfer in both directions between the buffered and streaming implementations. [Snapshot design](architecture.md#raft-state-and-protocol)
+## Benchmark results
 
-## Run the demo from an archive
+The 64 KiB storage workload compared v0.1.2 with the storage changes in this release. The table shows the median of the samples for each build. Each sample verified all 512 keys after reopening the store.
+
+| Environment | v0.1.2 write p99 | v0.1.3 write p99 | v0.1.2 ops/s | v0.1.3 ops/s |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, blocking WAL | 242 ms | 170 ms | 352 | 548 |
+| Linux ARM64 guest, io_uring WAL | 77.9 ms | 15.5 ms | 1,250 | 2,390 |
+
+The Mac ran 20,480 mutations per sample, with two samples per build. The Linux guest ran 5,120 mutations per sample, with four samples per build. Linux p99.9 varied and reached 923 ms in one updated-build sample.
+
+In a separate 160 MiB promotion test, the updated build published the flush before promotion completed on both platforms. The flush published in 23–25 ms on macOS and 9–11 ms on Linux, compared with 547–1,019 ms and 476–972 ms on v0.1.2. Every trial verified all 2,561 keys after reopening. [Benchmark methods](benchmark-results.md#macos-tail-latency-follow-up) · [Raw samples and binary checksums](verification/compaction-pressure-followup.json)
+
+## Run the demo
 
 The release includes a source archive and ARM64 executable archives for macOS and Linux. The source builds with Rust 1.88 or later. The demo needs Python 3.10 or later.
 
     ./scripts/demo.sh
 
-In the source archive, build first with `cargo build --release --locked`. In a native archive the demo discovers `bin/kvraft` automatically. On Linux, set `KVRAFT_WAL_BACKEND=io_uring` to exercise the ring backend on a kernel that permits rings.
+In the source archive, first run `cargo build --release --locked`. The native archives include `bin/kvraft`. On Linux, use `KVRAFT_WAL_BACKEND=io_uring ./scripts/demo.sh` on a kernel that permits io_uring.
 
-The demo starts three temporary replicas, kills the leader while clients write, and verifies point reads, bounded scans, and original write indices after retry. It checks the same results again after restarting all replicas. Use `--output-dir path/to/new-directory` to retain the logs and summary. [Operations guide](operations.md#sustained-mixed-workload-through-failover)
+The demo kills the leader while clients write, verifies the replacement leader and recovered replica, then checks point reads, scans, and retry results after a full restart. Use `--output-dir path/to/new-directory` to keep logs and the summary. [Operations guide](operations.md#sustained-mixed-workload-through-failover)
 
-## Release validation
+## Verify the release
 
-In the Mac benchmark, a 96 MiB snapshot used about 8 MiB of sampled process RSS during startup recovery and 9–10 MiB during chunked follower installation. The buffered builds used about 292–295 MiB in those samples. For a 62.5 MiB single-frame transfer, peak RSS fell from about 134 MiB to 11 MiB on the sender and from 132 MiB to 10 MiB on the follower. [Recovery measurements](benchmark-results.md#streaming-snapshot-recovery-and-follower-installation) · [Single-frame measurements](benchmark-results.md#streaming-single-frame-snapshot-transfers)
-
-Six single-frame samples installed byte-identical snapshots and verified all 1,000 values. A separate test killed the leader mid-transfer and verified that the follower discarded the partial file and recovered from the replacement. A sustained mixed workload completed 29,872 operations through five leader crashes and verified all replicas after restart. [Failover and compatibility evidence](https://github.com/ruxhme/kvraft/pull/7)
-
-## Verify and reproduce
-
-Run the following command from the directory containing the archives and checksum manifest.
+Run this from the directory containing the downloads.
 
     shasum -a 256 -c SHA256SUMS
 
-On Linux, `sha256sum -c SHA256SUMS` is equivalent. Native archives include the Rust dependency notices in `licenses/`. Every archive includes `verification/v0.1.2-build-provenance.json` with the source commit, toolchains, and binary digests.
-
-    python3 scripts/package-release.py target/github-release-v0.1.2 \
-      --binary aarch64-apple-darwin=target/release-validation/kvraft-macos-arm64 \
-      --binary aarch64-unknown-linux-gnu=target/release-validation/kvraft-linux-arm64 \
-      --evidence target/release-validation/v0.1.2-build-provenance.json
-
-The release workflow verifies Linux with both WAL backends and macOS with the blocking WAL. [GitHub release](https://github.com/ruxhme/kvraft/releases/tag/v0.1.2) · [CI workflow](../.github/workflows/ci.yml)
+On Linux, use `sha256sum -c SHA256SUMS`. Native archives include Rust dependency notices in `licenses/`. Each archive includes `verification/v0.1.3-build-provenance.json` with the exact source commit, toolchains, and binary digests. [GitHub release](https://github.com/ruxhme/kvraft/releases/tag/v0.1.3) · [CI workflow](../.github/workflows/ci.yml)
