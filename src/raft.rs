@@ -7,7 +7,7 @@ use crate::storage::codec::{Crc32, MAX_RECORD_BYTES, crc32, invalid};
 use crate::storage::{Store, StoreOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -4612,17 +4612,20 @@ fn rewrite_log_file(
 }
 
 fn read_log(path: &Path) -> io::Result<(u64, u64, Vec<LogEntry>, Vec<u64>)> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
     let file_len = file.metadata()?.len();
     if file_len > MAX_RAFT_LOG_BYTES {
         return Err(invalid("Raft log exceeds the configured size limit"));
     }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)
+    reader
+        .read_exact(&mut magic)
         .map_err(|_| invalid("truncated Raft log header"))?;
     let (base_index, base_term, header_bytes) = if &magic == LOG_MAGIC_V1 {
         let mut checksum = [0u8; 4];
-        file.read_exact(&mut checksum)
+        reader
+            .read_exact(&mut checksum)
             .map_err(|_| invalid("truncated Raft log header"))?;
         if u32::from_be_bytes(checksum) != crc32(LOG_MAGIC_V1) {
             return Err(invalid("invalid Raft log header checksum"));
@@ -4630,7 +4633,8 @@ fn read_log(path: &Path) -> io::Result<(u64, u64, Vec<LogEntry>, Vec<u64>)> {
         (0, 0, LEGACY_LOG_HEADER_BYTES)
     } else if &magic == LOG_MAGIC {
         let mut header_tail = [0u8; 20];
-        file.read_exact(&mut header_tail)
+        reader
+            .read_exact(&mut header_tail)
             .map_err(|_| invalid("truncated Raft log header"))?;
         let base_index = u64::from_be_bytes(header_tail[0..8].try_into().unwrap());
         let base_term = u64::from_be_bytes(header_tail[8..16].try_into().unwrap());
@@ -4650,43 +4654,30 @@ fn read_log(path: &Path) -> io::Result<(u64, u64, Vec<LogEntry>, Vec<u64>)> {
     let mut offsets = vec![header_bytes];
     let mut position = header_bytes;
     let mut previous_term = base_term;
-    loop {
+    let mut body_buffer = Vec::new();
+    while file_len - position >= 4 {
         let mut length_bytes = [0u8; 4];
-        file.seek(SeekFrom::Start(position))?;
-        let mut read = 0;
-        while read < length_bytes.len() {
-            match file.read(&mut length_bytes[read..])? {
-                0 => break,
-                count => read += count,
-            }
-        }
-        if read == 0 {
-            break;
-        }
-        if read < length_bytes.len() {
-            file.set_len(position)?;
-            file.sync_all()?;
-            break;
-        }
+        reader.read_exact(&mut length_bytes)?;
         let body_len = u32::from_be_bytes(length_bytes) as usize;
         if !(9..=MAX_REPLICATED_DATA_BYTES + 32).contains(&body_len) {
             return Err(invalid("Raft log entry length is out of range"));
         }
         let frame_len = 4u64 + body_len as u64 + 4;
-        if position + frame_len > file_len {
-            file.set_len(position)?;
-            file.sync_all()?;
+        if frame_len > file_len - position {
             break;
         }
-        let mut body = vec![0u8; body_len];
-        file.read_exact(&mut body)?;
+        if body_buffer.len() < body_len {
+            body_buffer = vec![0; body_len];
+        }
+        let body = &mut body_buffer[..body_len];
+        reader.read_exact(body)?;
         let mut checksum_bytes = [0u8; 4];
-        file.read_exact(&mut checksum_bytes)?;
-        if u32::from_be_bytes(checksum_bytes) != crc32(&body) {
+        reader.read_exact(&mut checksum_bytes)?;
+        if u32::from_be_bytes(checksum_bytes) != crc32(body) {
             return Err(invalid("Raft log entry checksum mismatch"));
         }
         let mut decoder = StateDecoder {
-            bytes: &body,
+            bytes: body,
             position: 0,
         };
         let entry = LogEntry {
@@ -4704,6 +4695,11 @@ fn read_log(path: &Path) -> io::Result<(u64, u64, Vec<LogEntry>, Vec<u64>)> {
         }
         position += frame_len;
         offsets.push(position);
+    }
+    if position != file_len {
+        let file = reader.into_inner();
+        file.set_len(position)?;
+        file.sync_all()?;
     }
     Ok((base_index, base_term, entries, offsets))
 }
@@ -5006,23 +5002,52 @@ mod applied_checkpoint_tests {
         assert!(loaded.is_empty());
         persistence.persist(1, Some(7), &first, None)?;
 
-        let replacement = vec![entry(b"one"), entry(b"new")];
+        let replacement = vec![entry(b"one"), entry(&vec![0x3f; 64 * 1024]), entry(b"new")];
         persistence.persist(1, Some(7), &replacement, Some(1))?;
+        let valid_offsets = persistence.log_offsets.clone();
+        let valid_length = *valid_offsets.last().unwrap() as usize;
+        let mut extended = replacement.clone();
+        extended.push(entry(b"next"));
+        persistence.persist(1, Some(7), &extended, None)?;
         drop(persistence);
 
         let log_path = directory.join("raft.log");
-        let valid_length = fs::metadata(&log_path)?.len();
-        let mut log = OpenOptions::new().append(true).open(&log_path)?;
-        log.write_all(&[0, 0, 0, 32, 0, 0])?;
-        log.sync_all()?;
-        drop(log);
+        let complete = fs::read(&log_path)?;
+        // Leave an incomplete length prefix, body, or checksum in the final frame.
+        for torn_length in [valid_length + 3, valid_length + 8, complete.len() - 1] {
+            fs::write(&log_path, &complete[..torn_length])?;
+            let (persistence, term, vote, _, _, loaded, _) = RaftPersistence::open(&directory)?;
+            assert_eq!(term, 1);
+            assert_eq!(vote, Some(7));
+            assert_eq!(loaded, replacement);
+            assert_eq!(persistence.log_offsets, valid_offsets);
+            assert_eq!(fs::read(&log_path)?, complete[..valid_length]);
+        }
 
-        let (persistence, term, vote, _, _, loaded, _) = RaftPersistence::open(&directory)?;
-        assert_eq!(term, 1);
-        assert_eq!(vote, Some(7));
-        assert_eq!(loaded, replacement);
-        assert_eq!(fs::metadata(&log_path)?.len(), valid_length);
+        let (mut persistence, _, _, _, _, _, _) = RaftPersistence::open(&directory)?;
+        persistence.persist(1, Some(7), &extended, None)?;
         drop(persistence);
+        let (persistence, _, _, _, _, loaded, _) = RaftPersistence::open(&directory)?;
+        assert_eq!(loaded, extended);
+        assert_eq!(fs::read(&log_path)?, complete);
+        drop(persistence);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn append_only_log_rejects_invalid_length_at_eof() -> io::Result<()> {
+        let directory = test_directory("invalid-log-length")?;
+        let log_path = directory.join("raft.log");
+        write_log_file(&log_path, 0, 0, &[])?;
+        let mut bytes = fs::read(&log_path)?;
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        fs::write(&log_path, &bytes)?;
+
+        let error = read_log(&log_path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("length is out of range"));
+        assert_eq!(fs::read(&log_path)?, bytes);
         fs::remove_dir_all(directory)?;
         Ok(())
     }
@@ -5172,6 +5197,49 @@ mod applied_checkpoint_tests {
                 reopened.len(),
                 append.as_secs_f64() * 1000.0,
                 rewrite.as_secs_f64() * 1000.0,
+            );
+            fs::remove_dir_all(directory)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "writes and times journal recovery fixtures"]
+    fn journal_recovery_probe() -> io::Result<()> {
+        for (value_bytes, count) in [(64, 65_536), (64 * 1024, 1_024)] {
+            let directory = test_directory("journal-recovery-probe")?;
+            let path = directory.join("raft.log");
+            let entries: Vec<_> = (0..count)
+                .map(|index| {
+                    let key = (index as u64).to_be_bytes().to_vec();
+                    let command = if index % 32 == 0 {
+                        Command::Delete(key)
+                    } else {
+                        Command::Put(key, vec![index as u8; value_bytes])
+                    };
+                    LogEntry {
+                        term: if index < count / 2 { 3 } else { 4 },
+                        command,
+                    }
+                })
+                .collect();
+            let written_offsets = write_log_file(&path, 17, 2, &entries)?;
+            let bytes_len = fs::metadata(&path)?.len();
+            // Read the fixture before timing to measure warm-cache recovery.
+            let checksum = crc32(&fs::read(&path)?);
+
+            let started = Instant::now();
+            let (base_index, base_term, reopened, offsets) = read_log(&path)?;
+            let elapsed = started.elapsed();
+
+            assert_eq!((base_index, base_term), (17, 2));
+            assert_eq!(reopened, entries);
+            assert_eq!(offsets, written_offsets);
+            assert_eq!(offsets.last().copied(), Some(bytes_len));
+            assert_eq!(crc32(&fs::read(&path)?), checksum);
+            println!(
+                "journal_recovery=value-bytes-{value_bytes} entries={count} journal_bytes={bytes_len} journal_crc={checksum:08x} recovery_ms={:.3}",
+                elapsed.as_secs_f64() * 1000.0,
             );
             fs::remove_dir_all(directory)?;
         }
