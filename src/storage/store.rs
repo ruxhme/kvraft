@@ -1471,7 +1471,7 @@ impl Store {
         let selected = &current_tables.files;
         let started = Instant::now();
         let level = selected.iter().map(|t| t.level).max().unwrap_or(1).max(1);
-        let outputs = merge_tables(&self.directory, selected, level, false, || {
+        let outputs = merge_tables(&self.directory, selected, level, false, &[], || {
             state.allocate_table_id()
         })?;
         publish_compaction(state, &self.directory, selected, outputs, started)?;
@@ -1564,6 +1564,7 @@ fn merge_tables<'a>(
     selected: &[Arc<Sstable>],
     output_level: u32,
     keep_tombstones: bool,
+    mut split_before: &[Vec<u8>],
     mut allocate_table_id: impl FnMut() -> io::Result<u64>,
 ) -> io::Result<CompactionOutputs<'a>> {
     // Cursors release their file locks between records, including during output sync.
@@ -1599,8 +1600,13 @@ fn merge_tables<'a>(
         if record.value.is_none() && !keep_tombstones {
             return Ok(true);
         }
+        let crosses_gap = split_before.first().is_some_and(|key| key <= &record.key);
+        if crosses_gap {
+            let passed = split_before.partition_point(|key| key <= &record.key);
+            split_before = &split_before[passed..];
+        }
         let size = 25 + record.key.len() + record.value.as_ref().map_or(0, Vec::len);
-        if !batch.is_empty() && bytes + size > COMPACTION_TARGET_BYTES {
+        if !batch.is_empty() && (crosses_gap || bytes + size > COMPACTION_TARGET_BYTES) {
             write_batch(&mut batch)?;
             bytes = 0;
         }
@@ -1899,6 +1905,7 @@ struct CompactionPlan {
     inputs: Vec<Arc<Sstable>>,
     output_level: u32,
     keep_tombstones: bool,
+    split_before: Vec<Vec<u8>>,
 }
 
 fn key_span(tables: &[Arc<Sstable>]) -> Option<(&[u8], &[u8])> {
@@ -1916,10 +1923,71 @@ fn overlaps(table: &Sstable, span: Option<(&[u8], &[u8])>) -> bool {
         .is_some_and(|((lo, hi), (first, last))| hi >= first && lo <= last)
 }
 
+fn merged_key_ranges(tables: &[Arc<Sstable>]) -> Vec<(&[u8], &[u8])> {
+    let mut sorted: Vec<_> = tables.iter().filter_map(|table| table.bounds()).collect();
+    sorted.sort_unstable();
+    let mut ranges = Vec::<(&[u8], &[u8])>::new();
+    for (first, last) in sorted {
+        if let Some((_, end)) = ranges.last_mut()
+            && first <= *end
+        {
+            *end = (*end).max(last);
+        } else {
+            ranges.push((first, last));
+        }
+    }
+    ranges
+}
+
 impl CompactionPlan {
-    fn level_zero(tables: &[Arc<Sstable>], threshold: usize) -> Option<Self> {
-        (level_zero_count(tables) >= threshold)
-            .then(|| Self::select(tables, 1, |table| table.level == 0))
+    fn level_zero(tables: &TableSet, threshold: usize) -> Option<Self> {
+        if level_zero_count(&tables.files) < threshold {
+            return None;
+        }
+        // An older overlapping Level 1 layout cannot provide disjoint output
+        // boundaries. Use the existing span-based selection for that layout.
+        if tables
+            .overlapping
+            .iter()
+            .any(|&index| tables.files[index].level == 1)
+        {
+            return Some(Self::select(&tables.files, 1, |table| table.level == 0));
+        }
+
+        let (mut inputs, remaining): (Vec<_>, Vec<_>) = tables
+            .files
+            .iter()
+            .cloned()
+            .partition(|table| table.level == 0);
+        let ranges = merged_key_ranges(&inputs);
+        let mut neighbors = Vec::new();
+        let mut deeper = Vec::new();
+        let mut split_before = Vec::new();
+        for table in remaining {
+            if table.level != 1 {
+                deeper.push(table);
+            } else if let Some((first, last)) = table.bounds() {
+                let next = ranges.partition_point(|&(_, end)| end < first);
+                if ranges.get(next).is_some_and(|&(start, _)| start <= last) {
+                    neighbors.push(table);
+                } else if next != 0 && next < ranges.len() {
+                    // This retained file lies between two source ranges.
+                    // No output may cover keys on both sides of it.
+                    split_before.push(first.to_vec());
+                }
+            }
+        }
+        inputs.extend(neighbors);
+        split_before.sort_unstable();
+        let span = key_span(&inputs);
+        // The retained Level 1 files are disjoint from the selected inputs.
+        let keep_tombstones = deeper.iter().any(|table| overlaps(table, span));
+        Some(Self {
+            inputs,
+            output_level: 1,
+            keep_tombstones,
+            split_before,
+        })
     }
 
     fn select(
@@ -1942,6 +2010,7 @@ impl CompactionPlan {
             inputs,
             output_level,
             keep_tombstones,
+            split_before: Vec::new(),
         }
     }
 
@@ -1978,7 +2047,7 @@ fn relieve_level_zero_pressure(
     // A writer only waits behind a merge when Level 0 has accumulated debt.
     let _compaction = compaction.lock().unwrap_or_else(|p| p.into_inner());
     let plan = CompactionPlan::level_zero(
-        &state.read().unwrap_or_else(|p| p.into_inner()).tables.files,
+        &state.read().unwrap_or_else(|p| p.into_inner()).tables,
         high_watermark,
     );
     if let Some(plan) = plan {
@@ -1997,7 +2066,7 @@ fn compact_background(
     let _compaction = compaction.lock().unwrap_or_else(|p| p.into_inner());
     let flush_plan = {
         let current = state.read().unwrap_or_else(|p| p.into_inner());
-        CompactionPlan::level_zero(&current.tables.files, options.compact_after_tables)
+        CompactionPlan::level_zero(&current.tables, options.compact_after_tables)
     };
     let merged_l0 = flush_plan.is_some();
     if let Some(plan) = flush_plan {
@@ -2030,6 +2099,7 @@ fn execute_background_merge(
         &plan.inputs,
         plan.output_level,
         plan.keep_tombstones,
+        &plan.split_before,
         || {
             // A flush can reserve an L0 ID while this merge runs. Both paths
             // allocate under the same state lock, which is released before I/O.
@@ -2466,7 +2536,7 @@ mod manifest_recovery_tests {
         wait_for_flush_count(1)?;
         store.delete(b"key")?;
         wait_for_flush_count(2)?;
-        let plan = CompactionPlan::level_zero(&store.state.read().unwrap().tables.files, 2)
+        let plan = CompactionPlan::level_zero(&store.state.read().unwrap().tables, 2)
             .expect("two flushed Level 0 inputs");
         assert!(!plan.keep_tombstones);
 

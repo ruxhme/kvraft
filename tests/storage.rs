@@ -134,6 +134,52 @@ fn compaction_preserves_disjoint_files_and_removes_deleted_ranges() -> io::Resul
 }
 
 #[test]
+fn level_zero_compaction_preserves_level_one_files_in_gaps() -> io::Result<()> {
+    let directory = TempDir::new();
+    let opts = StoreOptions {
+        compact_after_tables: 2,
+        ..options()
+    };
+    let store = Store::open(directory.path(), opts)?;
+    for key in [b"m", b"n"] {
+        store.put(key, key)?;
+        store.flush()?;
+    }
+    let middle = fs::read_dir(directory.path())?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with("-L1.sst"))
+        .expect("the middle range has compacted to Level 1");
+
+    for key in [b"a", b"z"] {
+        store.put(key, key)?;
+        store.flush()?;
+    }
+    assert!(middle.exists());
+    assert_eq!(store.stats()?.sstable_count, 3);
+    store.delete(b"a")?;
+    store.flush()?;
+    store.put(b"z", b"updated")?;
+    store.flush()?;
+    assert!(middle.exists());
+    assert_eq!(store.stats()?.sstable_count, 2);
+    drop(store);
+
+    let reopened = Store::open(directory.path(), opts)?;
+    assert_eq!(
+        reopened.scan(b"", None, 10)?,
+        vec![
+            (b"m".to_vec(), b"m".to_vec()),
+            (b"n".to_vec(), b"n".to_vec()),
+            (b"z".to_vec(), b"updated".to_vec()),
+        ]
+    );
+    assert_eq!(reopened.get(b"a")?, None);
+    Ok(())
+}
+
+#[test]
 fn split_compaction_reopens_and_resolves_updates_on_both_sides() -> io::Result<()> {
     let directory = TempDir::new();
     let opts = StoreOptions {

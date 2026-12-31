@@ -736,3 +736,29 @@ In the Linux ARM64 guest, the final io_uring comparison used four 5,120-mutation
 | Linux ARM64 guest, io_uring WAL | 476–972 ms | 9–11 ms |
 
 On the updated branch, the flush published before the promotion finished in all four trials. On v0.1.2, it published after the promotion. Each trial verified all 2,561 keys after reopening. [Follow-up samples and binary checksums](verification/compaction-pressure-followup.json)
+
+### Sparse Level 0 compaction
+
+The sparse probe seeds one Level 1 table with 512 keys and 64 KiB values. It writes 64 updates to two keys outside that table's range and flushes after each update. Each sample completes 16 compactions and checks all 514 keys after reopening. The probe uses the same source and separate build directories for v0.1.3 and the updated engine. Four samples per build ran in `ABBA BAAB` order on each platform.
+
+    cargo build --release --locked --example compaction-pressure
+    KVRAFT_WAL_BACKEND=blocking target/release/examples/compaction-pressure target/sparse-sample sparse
+
+On Linux, build with `--features uring` and set `KVRAFT_WAL_BACKEND=io_uring`. The reported sparse throughput includes the explicit flush after every write.
+
+| Sparse workload | v0.1.3 median writes/s | Updated median writes/s | v0.1.3 median compaction time | Updated median compaction time |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, blocking WAL | 22.7 | 39.7 | 1,400 ms | 249 ms |
+| Linux ARM64 guest, io_uring WAL | 31.7 | 252.6 | 1,602 ms | 50 ms |
+
+On both platforms, compaction input fell from 543,393,249 bytes to 6,170,348 bytes and output fell from 539,323,776 bytes to 2,100,544 bytes. The sparse fixture isolates the cost of rewriting one untouched table between two hot key ranges.
+
+The dense probe uses eight writers and overlaps the same keyspace. The short runs used four 5,120-mutation samples per build. The longer Mac run doubled `OPERATIONS_PER_WORKER` to 1,280 in both probes and ran two samples per build in updated, baseline, baseline, updated order. Median compaction bytes differed by less than 0.1% in each comparison. The short Mac p99 median was higher on the updated build, while the longer Mac run showed a lower median. Short-run Linux throughput was lower on the updated build with a lower p99 median.
+
+| Dense workload | v0.1.3 median ops/s | Updated median ops/s | v0.1.3 median write p99 | Updated median write p99 |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, 5,120 mutations | 471 | 484 | 171 ms | 198 ms |
+| macOS ARM64, 10,240 mutations | 391 | 559 | 218 ms | 171 ms |
+| Linux ARM64 guest, 5,120 mutations | 1,329 | 1,263 | 59.1 ms | 56.4 ms |
+
+The separate 160 MiB promotion probe verified flush publication before the promotion finished on both builds in every trial. Each trial checked all 2,561 keys after reopening. [Raw samples and binary checksums](verification/sparse-compaction.json)
