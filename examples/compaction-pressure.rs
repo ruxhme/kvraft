@@ -24,24 +24,115 @@ fn fill(value: &mut [u8], key: [u8; 2], version: usize) {
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
-    let usage =
-        || io::Error::other("usage: compaction-pressure <new data directory> [promotion|sparse]");
+    let usage = || {
+        io::Error::other(
+            "usage: compaction-pressure <new data directory> [promotion|sparse|tombstones]",
+        )
+    };
     let path = args.next().ok_or_else(usage)?;
     let path = Path::new(&path);
-    let mode = args.next();
-    if args.next().is_some()
-        || mode
-            .as_ref()
-            .is_some_and(|mode| mode != "promotion" && mode != "sparse")
-    {
+    let probe: fn(&Path) -> io::Result<()> = match args.next().as_deref() {
+        Some(mode) if mode == "promotion" => measure_flush_during_promotion,
+        Some(mode) if mode == "sparse" => measure_sparse_compaction,
+        Some(mode) if mode == "tombstones" => measure_tombstone_reclamation,
+        None => measure_sustained_writes,
+        _ => return Err(usage()),
+    };
+    if args.next().is_some() {
         return Err(usage());
     }
     fs::create_dir(path)?;
-    match mode.as_deref() {
-        Some(mode) if mode == "promotion" => measure_flush_during_promotion(path),
-        Some(_) => measure_sparse_compaction(path),
-        None => measure_sustained_writes(path),
+    probe(path)
+}
+
+fn tombstone_probe_key(region: u8, row: u16) -> Vec<u8> {
+    let mut key = vec![0; 512];
+    key[0] = region;
+    key[1..3].copy_from_slice(&row.to_be_bytes());
+    key
+}
+
+fn measure_tombstone_reclamation(path: &Path) -> io::Result<()> {
+    const DEEP_ROWS: u16 = 672;
+    const ROWS_PER_BATCH: u16 = 512;
+    let options = StoreOptions {
+        memtable_bytes: 2 * 1024 * 1024,
+        compact_after_tables: 4,
+    };
+    let store = Store::open(path, options)?;
+    // A 42 MiB snapshot crosses the Level 1 budget. Promotion leaves the
+    // middle region in Level 2 while later edge writes stay in Level 1.
+    let middle: Vec<_> = (0..DEEP_ROWS)
+        .map(|row| {
+            let mut value = vec![0; VALUE_BYTES];
+            fill(&mut value, row.to_be_bytes(), 0);
+            (tombstone_probe_key(1, row), value)
+        })
+        .collect();
+    store.replace_with_snapshot(&middle)?;
+    wait_before_deadline(|| Ok(store.stats()?.maintenance.compaction_count == 1))?;
+
+    let edge_batches: Vec<Vec<_>> = [0, 2]
+        .into_iter()
+        .flat_map(|region| {
+            [0, ROWS_PER_BATCH].into_iter().map(move |start| {
+                (start..start + ROWS_PER_BATCH)
+                    .map(|row| tombstone_probe_key(region, row))
+                    .collect()
+            })
+        })
+        .collect();
+    for keys in &edge_batches {
+        let puts: Vec<_> = keys
+            .iter()
+            .map(|key| (key.clone(), Some(vec![1; 64])))
+            .collect();
+        store.apply_batch(&puts)?;
+        store.flush()?;
     }
+
+    let before = store.stats()?.maintenance;
+    let masked = [&middle[0].0, &middle[middle.len() - 1].0];
+    let started = Instant::now();
+    for (index, keys) in edge_batches.iter().enumerate() {
+        let mut deletes: Vec<_> = keys.iter().map(|key| (key.clone(), None)).collect();
+        if index == 0 || index == edge_batches.len() - 1 {
+            deletes.push((masked[usize::from(index != 0)].clone(), None));
+        }
+        store.apply_batch(&deletes)?;
+        store.flush()?;
+    }
+    let elapsed = started.elapsed();
+    let stats = store.stats()?;
+    assert_eq!(
+        stats.maintenance.compaction_count - before.compaction_count,
+        1
+    );
+    drop(store);
+
+    let reopened = Store::open(path, options)?;
+    for key in edge_batches.iter().flatten() {
+        assert_eq!(reopened.get(key)?, None);
+    }
+    for (key, value) in &middle {
+        let expected = (!masked.contains(&key)).then_some(value.as_slice());
+        assert_eq!(reopened.get(key)?.as_deref(), expected);
+    }
+    let removed = edge_batches.len() * usize::from(ROWS_PER_BATCH) + masked.len();
+    println!(
+        concat!(
+            "deleted_keys={} verified_keys={} wal_backend={} elapsed_ms={:.3} ",
+            "compaction_ms={:.3} compaction_input_bytes={} compaction_output_bytes={}"
+        ),
+        removed,
+        removed + middle.len() - masked.len(),
+        stats.wal_backend,
+        millis(elapsed),
+        (stats.maintenance.compaction_micros - before.compaction_micros) as f64 / 1000.0,
+        stats.maintenance.compaction_input_bytes - before.compaction_input_bytes,
+        stats.maintenance.compaction_output_bytes - before.compaction_output_bytes,
+    );
+    Ok(())
 }
 
 fn measure_sparse_compaction(path: &Path) -> io::Result<()> {

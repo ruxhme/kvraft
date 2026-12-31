@@ -1471,7 +1471,7 @@ impl Store {
         let selected = &current_tables.files;
         let started = Instant::now();
         let level = selected.iter().map(|t| t.level).max().unwrap_or(1).max(1);
-        let outputs = merge_tables(&self.directory, selected, level, false, &[], || {
+        let outputs = merge_tables(&self.directory, selected, level, &[], &[], || {
             state.allocate_table_id()
         })?;
         publish_compaction(state, &self.directory, selected, outputs, started)?;
@@ -1563,7 +1563,7 @@ fn merge_tables<'a>(
     directory: &'a Path,
     selected: &[Arc<Sstable>],
     output_level: u32,
-    keep_tombstones: bool,
+    retained: &[Arc<Sstable>],
     mut split_before: &[Vec<u8>],
     mut allocate_table_id: impl FnMut() -> io::Result<u64>,
 ) -> io::Result<CompactionOutputs<'a>> {
@@ -1573,6 +1573,8 @@ fn merge_tables<'a>(
         .iter()
         .map(|table| ScanSource::Table(table.range_iter(b"", None, buffer_limit)))
         .collect();
+    let retained_ranges = merged_key_ranges(retained);
+    let mut remaining_ranges = retained_ranges.as_slice();
     let mut outputs = CompactionOutputs {
         directory,
         paths: Vec::new(),
@@ -1597,8 +1599,19 @@ fn merge_tables<'a>(
         Ok(())
     };
     merge_newest(sources, |record| {
-        if record.value.is_none() && !keep_tombstones {
-            return Ok(true);
+        if record.value.is_none() {
+            let key = record.key.as_slice();
+            // The merge visits keys in order. Once a retained range ends,
+            // it cannot contain an older version of any later key.
+            while remaining_ranges.first().is_some_and(|&(_, end)| end < key) {
+                remaining_ranges = &remaining_ranges[1..];
+            }
+            if remaining_ranges
+                .first()
+                .is_none_or(|&(start, _)| start > key)
+            {
+                return Ok(true);
+            }
         }
         let crosses_gap = split_before.first().is_some_and(|key| key <= &record.key);
         if crosses_gap {
@@ -1904,7 +1917,7 @@ fn level_budget(level: u32) -> u64 {
 struct CompactionPlan {
     inputs: Vec<Arc<Sstable>>,
     output_level: u32,
-    keep_tombstones: bool,
+    retained: Vec<Arc<Sstable>>,
     split_before: Vec<Vec<u8>>,
 }
 
@@ -1981,11 +1994,14 @@ impl CompactionPlan {
         split_before.sort_unstable();
         let span = key_span(&inputs);
         // The retained Level 1 files are disjoint from the selected inputs.
-        let keep_tombstones = deeper.iter().any(|table| overlaps(table, span));
+        let retained = deeper
+            .into_iter()
+            .filter(|table| overlaps(table, span))
+            .collect();
         Some(Self {
             inputs,
             output_level: 1,
-            keep_tombstones,
+            retained,
             split_before,
         })
     }
@@ -2005,11 +2021,14 @@ impl CompactionPlan {
         // Destination files can extend the source span. Check the entire
         // merged range before dropping deletes, including for legacy layouts.
         let merged_span = key_span(&inputs);
-        let keep_tombstones = retained.iter().any(|table| overlaps(table, merged_span));
+        let retained = retained
+            .into_iter()
+            .filter(|table| overlaps(table, merged_span))
+            .collect();
         Self {
             inputs,
             output_level,
-            keep_tombstones,
+            retained,
             split_before: Vec::new(),
         }
     }
@@ -2098,7 +2117,7 @@ fn execute_background_merge(
         directory,
         &plan.inputs,
         plan.output_level,
-        plan.keep_tombstones,
+        &plan.retained,
         &plan.split_before,
         || {
             // A flush can reserve an L0 ID while this merge runs. Both paths
@@ -2538,7 +2557,7 @@ mod manifest_recovery_tests {
         wait_for_flush_count(2)?;
         let plan = CompactionPlan::level_zero(&store.state.read().unwrap().tables, 2)
             .expect("two flushed Level 0 inputs");
-        assert!(!plan.keep_tombstones);
+        assert!(plan.retained.is_empty());
 
         store.put(b"key", b"new")?;
         wait_for_flush_count(3)?;
@@ -2552,6 +2571,75 @@ mod manifest_recovery_tests {
         assert_eq!(store.get(b"key")?.as_deref(), Some(b"new".as_slice()));
         assert_eq!(store.stats()?.sequence, 3);
         drop(store);
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_reclaims_deletes_outside_retained_ranges() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "kvraft-compaction-tombstones-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&path)?;
+        // Two ranges meet at n across different levels. The range starting
+        // at r is separate, leaving q in a gap within the overall span.
+        for (id, level, keys) in [
+            (1, 2, [b"m", b"n"]),
+            (2, 3, [b"n", b"p"]),
+            (3, 2, [b"r", b"s"]),
+        ] {
+            let entries = keys.map(|key| {
+                (
+                    key.to_vec(),
+                    Record {
+                        key: key.to_vec(),
+                        sequence: id,
+                        value: Some(b"older".to_vec()),
+                    },
+                )
+            });
+            Sstable::create(&path, id, level, &entries)?;
+        }
+        let options = StoreOptions {
+            compact_after_tables: 2,
+            ..StoreOptions::default()
+        };
+        let store = Store::open(&path, options)?;
+        for keys in [[b"a", b"m", b"n", b"p"], [b"q", b"r", b"s", b"z"]] {
+            for key in keys {
+                store.delete(key)?;
+            }
+            store.flush()?;
+        }
+        let sequence = store.stats()?.sequence;
+        drop(store);
+
+        let (tables, _) = read_manifest(&path)?;
+        let mut output = tables.iter().filter(|table| table.level == 1);
+        let merged = output
+            .next()
+            .expect("the merge retained necessary tombstones");
+        assert!(output.next().is_none());
+        for key in [b"m", b"n", b"p", b"r", b"s"] {
+            let record = merged.lookup(key)?.expect("older value needs a tombstone");
+            assert!(record.value.is_none());
+        }
+        for key in [b"a", b"q", b"z"] {
+            assert!(
+                merged.lookup(key)?.is_none(),
+                "unneeded tombstone for {key:?}"
+            );
+        }
+        drop(tables);
+
+        let reopened = Store::open(&path, options)?;
+        for key in [b"a", b"m", b"n", b"p", b"q", b"r", b"s", b"z"] {
+            assert_eq!(reopened.get(key)?, None);
+        }
+        assert!(reopened.scan(b"", None, 16)?.is_empty());
+        assert_eq!(reopened.put(b"later", b"value")?, sequence + 1);
+        drop(reopened);
         fs::remove_dir_all(path)?;
         Ok(())
     }
@@ -2735,7 +2823,7 @@ mod manifest_recovery_tests {
             };
             assert_eq!(plan.output_level, 3);
             assert_eq!(plan.inputs.len(), 2);
-            assert!(!plan.keep_tombstones);
+            assert!(plan.retained.is_empty());
             manifest_fault::POINT.set(point.clone()).unwrap();
             let result = execute_background_merge(&store.state, &directory, plan);
             let failure = match point.as_str() {
