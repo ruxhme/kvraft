@@ -807,3 +807,27 @@ Use `large` for the second fixture and a fresh seed directory. For Linux io_urin
 | Linux ARM64 guest, io_uring WAL | 345.71 ms | 45.32 ms | 20.30 ms | 20.00 ms |
 
 The table reports median `Store::open` time, including record validation, MemTable rebuild, and worker startup. Each run then verifies every key and the final sequence number. The fixtures were byte-identical on macOS and Linux. [Raw samples, fixture checksums and binary checksums](verification/wal-recovery.json)
+
+### Buffered Raft journal writes
+
+The journal probe measures production appends with one sync per group and atomic journal replacement with file and directory syncs. It compares the buffered writer with `aabbafe`, the merged baseline. The 64-byte fixture writes 16,384 entries in groups of 64. The 64 KiB fixture writes 512 entries in groups of 16. Each platform runs four samples per build in `ABBA BAAB` order from separate executables with the same probe source. Each sample reopens the appended and replaced journals and checks every entry, every file offset, and the journal checksum.
+
+    cargo test --release --locked --lib raft::applied_checkpoint_tests::journal_write_probe -- --exact --ignored --nocapture
+
+The separate three-node loopback comparison uses `kvraft bench-cluster <leader-address> 4096 16 0 uniform`. Each sample seeds 1,000 keys and times 4,096 writes with 16 clients. It checks that all three replicas applied the writes. Runs use dedicated peer listeners, pre-vote, a 2-second election timeout base, 32 client workers, and a snapshot threshold of 16,384 entries. Two samples per build run in `ABBA` order on each platform.
+
+| Journal fixture | Baseline median append | Buffered median append | Baseline median replacement | Buffered median replacement |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, 64-byte values | 1,000.8 ms | 704.4 ms | 96.1 ms | 9.2 ms |
+| macOS ARM64, 64 KiB values | 119.0 ms | 118.5 ms | 29.9 ms | 31.0 ms |
+| Linux ARM64 VM, 64-byte values | 133.1 ms | 110.8 ms | 19.5 ms | 3.1 ms |
+| Linux ARM64 VM, 64 KiB values | 71.4 ms | 71.6 ms | 39.2 ms | 41.1 ms |
+
+Each fixture had the same journal length and checksum on both builds and platforms. The small-entry journal benefited from buffering across entries. Large-record times stayed close and median replacement time was slightly higher on the buffered build.
+
+| Three-node workload | Baseline median writes/s | Buffered median writes/s | Baseline median write p99 | Buffered median write p99 |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, blocking WAL | 745 | 802 | 42.2 ms | 41.2 ms |
+| Linux ARM64 VM, io_uring WAL | 7,717 | 8,029 | 3.74 ms | 3.49 ms |
+
+The Raft journal uses the same buffered file writer with either local storage WAL backend. The raw samples include the earlier macOS run that buffered entries before the encoder was changed to emit each frame contiguously. [Raw samples and binary checksums](verification/raft-journal-writes.json)

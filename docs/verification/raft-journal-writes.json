@@ -1,0 +1,766 @@
+{
+  "baseline_commit": "aabbafe9242b818a9b407c86b8f6a1dea0027c7f",
+  "candidate_commit": "22b1e647733a6490e96739f1ea27f07fe8dae2fb",
+  "macos": {
+    "environment": "Apple M2, macOS 27.3 (26C62), Rust 1.96.0",
+    "cluster_wal_backend": "blocking",
+    "binary_sha256": {
+      "journal_probe": {
+        "baseline": "a6ff5cc7b1b351b6e411e1b5a725bfcfceb164efbe2dbe78c8de036d9e7c41ea",
+        "candidate": "926677b7efa4a70c0bc7b734843f60e70318a3c0cee0e95937362cabe62dfd7e"
+      },
+      "kvraft": {
+        "baseline": "34ff51fdda2872122a26588f36352f14f6a44ba78a9eeade6756f1bc93afd403",
+        "candidate": "beac405c89e67a459920215fc62448f2f573231523a2171d09a3ddbdbe27541a"
+      }
+    },
+    "journal": [
+      {
+        "sample": "1-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 998.804,
+        "rewrite_ms": 96.668,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "1-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 118.998,
+        "rewrite_ms": 29.472,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "2-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 708.07,
+        "rewrite_ms": 8.602,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "2-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 121.703,
+        "rewrite_ms": 26.915,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "3-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 702.214,
+        "rewrite_ms": 8.457,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "3-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 117.247,
+        "rewrite_ms": 28.57,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "4-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 1005.841,
+        "rewrite_ms": 111.927,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "4-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 118.222,
+        "rewrite_ms": 30.586,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "5-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 706.616,
+        "rewrite_ms": 9.988,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "5-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 118.991,
+        "rewrite_ms": 33.504,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "6-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 1002.796,
+        "rewrite_ms": 94.422,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "6-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 118.94,
+        "rewrite_ms": 29.421,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "7-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 992.211,
+        "rewrite_ms": 95.473,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "7-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 119.969,
+        "rewrite_ms": 30.323,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "8-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 699.927,
+        "rewrite_ms": 9.755,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "8-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 117.983,
+        "rewrite_ms": 34.749,
+        "build": "candidate",
+        "value_bytes": 65536
+      }
+    ],
+    "cluster": [
+      {
+        "cluster_sample": "1-baseline",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 714.46,
+        "p50_us": 23087.96,
+        "p99_us": 43971.54,
+        "p999_us": 47962.42,
+        "verified_replicas": 3,
+        "build": "baseline"
+      },
+      {
+        "cluster_sample": "2-candidate",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 808.17,
+        "p50_us": 18693.25,
+        "p99_us": 42193.58,
+        "p999_us": 47904.67,
+        "verified_replicas": 3,
+        "build": "candidate"
+      },
+      {
+        "cluster_sample": "3-candidate",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 795.89,
+        "p50_us": 19163.0,
+        "p99_us": 40153.83,
+        "p999_us": 44574.83,
+        "verified_replicas": 3,
+        "build": "candidate"
+      },
+      {
+        "cluster_sample": "4-baseline",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 775.59,
+        "p50_us": 19079.71,
+        "p99_us": 40358.5,
+        "p999_us": 48984.88,
+        "verified_replicas": 3,
+        "build": "baseline"
+      }
+    ]
+  },
+  "linux": {
+    "environment": "Ubuntu 24.04 ARM64 guest on the same Mac, 6.8.0-155-generic, Rust 1.88.0",
+    "cluster_wal_backend": "io_uring",
+    "binary_sha256": {
+      "journal_probe": {
+        "baseline": "c0d5266314f98c7607d772e193424512daff8e1bf9ec0c34a2fca3f66f0f875f",
+        "candidate": "c4b04b71772bc7af9e40c64d5eb616295dd8806ef595e0c202b14aed5bfd0366"
+      },
+      "kvraft": {
+        "baseline": "2ccfc4b3e02f5be06c23f149f2563d6b1463c3d2a575698877906bc67e8ab922",
+        "candidate": "f81b31a29141e73c0559761448ebf5a8f630767521ad48b07ad130659cab890d"
+      }
+    },
+    "journal": [
+      {
+        "sample": "1-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 148.154,
+        "rewrite_ms": 20.375,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "1-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 76.118,
+        "rewrite_ms": 64.962,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "2-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 110.522,
+        "rewrite_ms": 3.237,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "2-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 94.524,
+        "rewrite_ms": 45.168,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "3-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 108.581,
+        "rewrite_ms": 3.043,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "3-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 73.808,
+        "rewrite_ms": 48.421,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "4-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 136.916,
+        "rewrite_ms": 19.301,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "4-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 74.667,
+        "rewrite_ms": 34.117,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "5-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 111.891,
+        "rewrite_ms": 3.103,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "5-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 52.589,
+        "rewrite_ms": 34.111,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "6-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 129.225,
+        "rewrite_ms": 19.067,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "6-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 53.58,
+        "rewrite_ms": 35.908,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "7-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 128.278,
+        "rewrite_ms": 19.794,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "7-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 68.222,
+        "rewrite_ms": 42.462,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "8-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 111.17,
+        "rewrite_ms": 3.151,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "8-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 69.377,
+        "rewrite_ms": 36.984,
+        "build": "candidate",
+        "value_bytes": 65536
+      }
+    ],
+    "cluster": [
+      {
+        "cluster_sample": "1-baseline",
+        "backend": "io_uring",
+        "operations": 4096,
+        "ops_per_s": 7999.36,
+        "p50_us": 1848.56,
+        "p99_us": 3734.48,
+        "p999_us": 6070.86,
+        "verified_replicas": 3,
+        "build": "baseline"
+      },
+      {
+        "cluster_sample": "2-candidate",
+        "backend": "io_uring",
+        "operations": 4096,
+        "ops_per_s": 7944.72,
+        "p50_us": 1863.43,
+        "p99_us": 3681.72,
+        "p999_us": 3991.77,
+        "verified_replicas": 3,
+        "build": "candidate"
+      },
+      {
+        "cluster_sample": "3-candidate",
+        "backend": "io_uring",
+        "operations": 4096,
+        "ops_per_s": 8114.01,
+        "p50_us": 1817.87,
+        "p99_us": 3295.64,
+        "p999_us": 4520.76,
+        "verified_replicas": 3,
+        "build": "candidate"
+      },
+      {
+        "cluster_sample": "4-baseline",
+        "backend": "io_uring",
+        "operations": 4096,
+        "ops_per_s": 7434.66,
+        "p50_us": 1977.17,
+        "p99_us": 3746.35,
+        "p999_us": 4152.19,
+        "verified_replicas": 3,
+        "build": "baseline"
+      }
+    ]
+  },
+  "intermediate_macos": {
+    "commit": "8efa3ad31359bf0a87607013509636309953c0f3",
+    "cluster_wal_backend": "blocking",
+    "binary_sha256": {
+      "journal_probe": {
+        "baseline": "a6ff5cc7b1b351b6e411e1b5a725bfcfceb164efbe2dbe78c8de036d9e7c41ea",
+        "candidate": "21ab7be19d9d33d8a560453a1165e79288c0151c1a2e1a3088de8ac77a03f744"
+      },
+      "kvraft": {
+        "baseline": "34ff51fdda2872122a26588f36352f14f6a44ba78a9eeade6756f1bc93afd403",
+        "candidate": "fb0ba27c6c185118326731f62f2a2c9133c3c8ab48895fcf51f23ea8bc594ad4"
+      }
+    },
+    "journal": [
+      {
+        "sample": "1-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 996.981,
+        "rewrite_ms": 95.983,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "1-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 122.012,
+        "rewrite_ms": 29.279,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "2-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 707.514,
+        "rewrite_ms": 10.424,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "2-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 124.924,
+        "rewrite_ms": 27.158,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "3-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 715.827,
+        "rewrite_ms": 15.76,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "3-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 122.988,
+        "rewrite_ms": 44.89,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "4-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 1059.926,
+        "rewrite_ms": 93.043,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "4-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 129.948,
+        "rewrite_ms": 30.24,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "5-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 724.656,
+        "rewrite_ms": 8.916,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "5-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 131.951,
+        "rewrite_ms": 30.347,
+        "build": "candidate",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "6-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 1017.888,
+        "rewrite_ms": 92.021,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "6-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 127.55,
+        "rewrite_ms": 29.999,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "7-baseline",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 1029.931,
+        "rewrite_ms": 91.867,
+        "build": "baseline",
+        "value_bytes": 64
+      },
+      {
+        "sample": "7-baseline",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 123.938,
+        "rewrite_ms": 30.085,
+        "build": "baseline",
+        "value_bytes": 65536
+      },
+      {
+        "sample": "8-candidate",
+        "entries": 16384,
+        "groups": 256,
+        "batch_size": 64,
+        "journal_bytes": 1589276,
+        "journal_crc": "6e899cad",
+        "append_ms": 711.941,
+        "rewrite_ms": 10.807,
+        "build": "candidate",
+        "value_bytes": 64
+      },
+      {
+        "sample": "8-candidate",
+        "entries": 512,
+        "groups": 32,
+        "batch_size": 16,
+        "journal_bytes": 33571356,
+        "journal_crc": "7667d067",
+        "append_ms": 122.912,
+        "rewrite_ms": 34.327,
+        "build": "candidate",
+        "value_bytes": 65536
+      }
+    ],
+    "cluster": [
+      {
+        "cluster_sample": "1-baseline",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 715.01,
+        "p50_us": 22487.21,
+        "p99_us": 45131.71,
+        "p999_us": 48978.58,
+        "verified_replicas": 3,
+        "build": "baseline"
+      },
+      {
+        "cluster_sample": "2-candidate",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 805.83,
+        "p50_us": 18883.79,
+        "p99_us": 40186.29,
+        "p999_us": 46030.83,
+        "verified_replicas": 3,
+        "build": "candidate"
+      },
+      {
+        "cluster_sample": "3-candidate",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 825.52,
+        "p50_us": 18769.83,
+        "p99_us": 38231.08,
+        "p999_us": 39243.33,
+        "verified_replicas": 3,
+        "build": "candidate"
+      },
+      {
+        "cluster_sample": "4-baseline",
+        "backend": "blocking",
+        "operations": 4096,
+        "ops_per_s": 719.25,
+        "p50_us": 22865.71,
+        "p99_us": 42761.62,
+        "p999_us": 48498.62,
+        "verified_replicas": 3,
+        "build": "baseline"
+      }
+    ]
+  }
+}
