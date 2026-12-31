@@ -294,11 +294,6 @@ struct FlushTask {
     wal_paths: Vec<PathBuf>,
 }
 
-enum MaintenanceRequest {
-    Flush(FlushTask),
-    RecheckCompaction,
-}
-
 enum ScanSource<'a> {
     Table(SstableRangeIter<'a>),
     MemTable(std::vec::IntoIter<(Vec<u8>, Record)>),
@@ -320,18 +315,31 @@ struct FlushGate {
 }
 
 #[derive(Clone)]
+struct CompactionControl {
+    exclusive: Arc<Mutex<()>>,
+    wake: SyncSender<()>,
+}
+
+impl CompactionControl {
+    fn request(&self) {
+        // A pending wake already tells the compactor to check the latest manifest.
+        let _ = self.wake.try_send(());
+    }
+}
+
+#[derive(Clone)]
 pub struct Store {
     directory: Arc<PathBuf>,
     state: Arc<RwLock<State>>,
     wal: Arc<Mutex<WalState>>,
     write_barrier: Arc<RwLock<()>>,
     sequence: Arc<AtomicU64>,
-    compaction: Arc<Mutex<()>>,
+    compaction: CompactionControl,
     options: StoreOptions,
-    maintenance_sender: Sender<MaintenanceRequest>,
+    flush_sender: Sender<FlushTask>,
     wal_sender: Sender<WalRequest>,
     flush_gate: Arc<FlushGate>,
-    // Drop this after the senders so the last clone can join both workers.
+    // Drop this after the senders so the last clone can join the workers.
     _workers: Arc<StoreWorkers>,
 }
 
@@ -490,7 +498,8 @@ impl Store {
             mutex: Mutex::new(()),
             changed: Condvar::new(),
         });
-        let (maintenance_sender, maintenance_receiver) = mpsc::channel();
+        let (flush_sender, flush_receiver) = mpsc::channel();
+        let (compaction_wake, compaction_receiver) = mpsc::sync_channel(1);
         let (wal_sender, wal_receiver) = mpsc::channel();
         let (wal_ready, started) = mpsc::sync_channel(0);
         let writer_wal = Arc::clone(&wal);
@@ -502,18 +511,22 @@ impl Store {
         started
             .recv()
             .map_err(|_| io::Error::other("WAL worker stopped during initialization"))??;
-        let compaction = Arc::new(Mutex::new(()));
-        let worker_compaction = Arc::clone(&compaction);
+        let compaction = CompactionControl {
+            exclusive: Arc::new(Mutex::new(())),
+            wake: compaction_wake,
+        };
+        let worker_compaction = compaction.clone();
+        let directory = Arc::new(directory);
         let worker_wal = Arc::clone(&wal);
         let worker_state = Arc::clone(&state);
-        let worker_directory = Arc::new(directory.clone());
+        let worker_directory = Arc::clone(&directory);
         let worker_gate = Arc::clone(&gate);
         workers.threads.push(
             thread::Builder::new()
                 .name("lsm-flusher".to_owned())
                 .spawn(move || {
                     flush_worker(
-                        maintenance_receiver,
+                        flush_receiver,
                         worker_state,
                         worker_directory,
                         options,
@@ -523,15 +536,31 @@ impl Store {
                     )
                 })?,
         );
+        let compaction_lock = Arc::clone(&compaction.exclusive);
+        let compaction_state = Arc::clone(&state);
+        let compaction_directory = Arc::clone(&directory);
+        workers.threads.push(
+            thread::Builder::new()
+                .name("lsm-compactor".to_owned())
+                .spawn(move || {
+                    compaction_worker(
+                        compaction_receiver,
+                        &compaction_state,
+                        &compaction_directory,
+                        options,
+                        &compaction_lock,
+                    )
+                })?,
+        );
         let store = Self {
-            directory: Arc::new(directory),
+            directory,
             state,
             wal,
             write_barrier,
             sequence,
             compaction,
             options,
-            maintenance_sender,
+            flush_sender,
             wal_sender,
             flush_gate: gate,
             _workers: Arc::new(workers),
@@ -1008,6 +1037,21 @@ impl Store {
     }
 
     pub fn flush(&self) -> io::Result<()> {
+        self.flush_records()?;
+        // Explicit flush still gives eligible maintenance a turn before returning.
+        if let Err(error) = compact_background(
+            &self.state,
+            &self.directory,
+            self.options,
+            &self.compaction.exclusive,
+            true,
+        ) {
+            record_compaction_error(&self.state, error);
+        }
+        Ok(())
+    }
+
+    fn flush_records(&self) -> io::Result<()> {
         let mut retried_failure = false;
         loop {
             if self.flush_gate.pending.load(Ordering::Acquire) {
@@ -1051,12 +1095,16 @@ impl Store {
     }
 
     pub fn compact(&self) -> io::Result<()> {
-        self.flush()?;
+        self.flush_records()?;
         let _barrier = self
             .write_barrier
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let _compaction = self.compaction.lock().unwrap_or_else(|p| p.into_inner());
+        let _compaction = self
+            .compaction
+            .exclusive
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut state = self
             .state
             .write()
@@ -1065,9 +1113,7 @@ impl Store {
         if let Err(error) = &result {
             state.compaction_error = Some(error.to_string());
         } else {
-            let _ = self
-                .maintenance_sender
-                .send(MaintenanceRequest::RecheckCompaction);
+            self.compaction.request();
         }
         result
     }
@@ -1112,12 +1158,16 @@ impl Store {
         &self,
         entries: impl ExactSizeIterator<Item = io::Result<(Vec<u8>, Vec<u8>)>>,
     ) -> io::Result<()> {
-        self.flush()?;
+        self.flush_records()?;
         let _barrier = self
             .write_barrier
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _compaction = self.compaction.lock().unwrap_or_else(|p| p.into_inner());
+        let _compaction = self
+            .compaction
+            .exclusive
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut state = self
             .state
             .write()
@@ -1245,9 +1295,7 @@ impl Store {
         }
         let mut wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
         wal.segments = retained;
-        let _ = self
-            .maintenance_sender
-            .send(MaintenanceRequest::RecheckCompaction);
+        self.compaction.request();
         Ok(())
     }
 
@@ -1383,10 +1431,7 @@ impl Store {
         };
 
         self.flush_gate.pending.store(true, Ordering::Release);
-        if let Err(error) = self
-            .maintenance_sender
-            .send(MaintenanceRequest::Flush(task))
-        {
+        if let Err(error) = self.flush_sender.send(task) {
             let _guard = self
                 .flush_gate
                 .mutex
@@ -1615,63 +1660,65 @@ fn elapsed_micros(started: Instant) -> u64 {
 }
 
 fn flush_worker(
-    receiver: Receiver<MaintenanceRequest>,
+    receiver: Receiver<FlushTask>,
     state: Arc<RwLock<State>>,
     directory: Arc<PathBuf>,
     options: StoreOptions,
     gate: Arc<FlushGate>,
-    compaction: Arc<Mutex<()>>,
+    compaction: CompactionControl,
     wal: Arc<Mutex<WalState>>,
 ) {
+    while let Ok(task) = receiver.recv() {
+        let high_watermark = options.compact_after_tables.saturating_mul(2);
+        if let Err(error) =
+            relieve_level_zero_pressure(&state, &directory, &compaction.exclusive, high_watermark)
+        {
+            record_compaction_error(&state, error);
+        }
+        let result = flush_snapshot(&task, &state, &directory, &wal);
+        if let Err(error) = &result {
+            eprintln!("background flush failed: {error}");
+            state.write().unwrap_or_else(|p| p.into_inner()).flush_error = Some(error.to_string());
+        }
+        {
+            let _guard = gate.mutex.lock().unwrap_or_else(|p| p.into_inner());
+            gate.pending.store(false, Ordering::Release);
+            gate.changed.notify_all();
+        }
+        if result.is_ok() {
+            compaction.request();
+        }
+    }
+}
+
+fn compaction_worker(
+    wake: Receiver<()>,
+    state: &RwLock<State>,
+    directory: &Path,
+    options: StoreOptions,
+    compaction: &Mutex<()>,
+) {
     loop {
-        let request = match receiver.try_recv() {
-            Ok(request) => request,
-            Err(TryRecvError::Disconnected) => break,
-            Err(TryRecvError::Empty) => {
-                let work = compact_background(&state, &directory, options, &compaction, false);
-                match work {
-                    Ok(true) => continue,
-                    Ok(false) => match receiver.recv() {
-                        Ok(request) => request,
-                        Err(_) => break,
-                    },
-                    Err(error) => {
-                        record_compaction_error(&state, error);
-                        match receiver.recv_timeout(COMPACTION_RETRY_DELAY) {
-                            Ok(request) => request,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
-                }
-            }
-        };
-        let MaintenanceRequest::Flush(task) = request else {
-            continue;
-        };
-        let flush_result = flush_snapshot(&task, &state, &directory, &wal);
-        match flush_result {
-            Ok(()) => {
-                if let Err(error) =
-                    compact_background(&state, &directory, options, &compaction, true)
-                {
-                    record_compaction_error(&state, error);
+        if matches!(wake.try_recv(), Err(TryRecvError::Disconnected)) {
+            break;
+        }
+        match compact_background(state, directory, options, compaction, false) {
+            Ok(true) => {}
+            Ok(false) => {
+                if wake.recv().is_err() {
+                    break;
                 }
             }
             Err(error) => {
-                eprintln!("background flush failed: {error}");
-                let mut current = state
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                current.flush_error = Some(error.to_string());
+                record_compaction_error(state, error);
+                if matches!(
+                    wake.recv_timeout(COMPACTION_RETRY_DELAY),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ) {
+                    break;
+                }
             }
         }
-        let _guard = gate
-            .mutex
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        gate.pending.store(false, Ordering::Release);
-        gate.changed.notify_all();
     }
 }
 
@@ -1859,6 +1906,11 @@ fn overlaps(table: &Sstable, span: Option<(&[u8], &[u8])>) -> bool {
 }
 
 impl CompactionPlan {
+    fn level_zero(tables: &[Arc<Sstable>], threshold: usize) -> Option<Self> {
+        (level_zero_count(tables) >= threshold)
+            .then(|| Self::select(tables, 1, |table| table.level == 0))
+    }
+
     fn select(
         tables: &[Arc<Sstable>],
         output_level: u32,
@@ -1898,6 +1950,32 @@ impl CompactionPlan {
     }
 }
 
+fn level_zero_count(tables: &[Arc<Sstable>]) -> usize {
+    tables.iter().filter(|table| table.level == 0).count()
+}
+
+fn relieve_level_zero_pressure(
+    state: &RwLock<State>,
+    directory: &Path,
+    compaction: &Mutex<()>,
+    high_watermark: usize,
+) -> io::Result<()> {
+    let count = level_zero_count(&state.read().unwrap_or_else(|p| p.into_inner()).tables.files);
+    if count < high_watermark {
+        return Ok(());
+    }
+    // A writer only waits behind a merge when Level 0 has accumulated debt.
+    let _compaction = compaction.lock().unwrap_or_else(|p| p.into_inner());
+    let plan = CompactionPlan::level_zero(
+        &state.read().unwrap_or_else(|p| p.into_inner()).tables.files,
+        high_watermark,
+    );
+    if let Some(plan) = plan {
+        execute_background_merge(state, directory, plan)?;
+    }
+    Ok(())
+}
+
 fn compact_background(
     state: &RwLock<State>,
     directory: &Path,
@@ -1908,9 +1986,7 @@ fn compact_background(
     let _compaction = compaction.lock().unwrap_or_else(|p| p.into_inner());
     let flush_plan = {
         let current = state.read().unwrap_or_else(|p| p.into_inner());
-        let l0_count = current.tables.files.iter().filter(|t| t.level == 0).count();
-        (l0_count >= options.compact_after_tables)
-            .then(|| CompactionPlan::select(&current.tables.files, 1, |t| t.level == 0))
+        CompactionPlan::level_zero(&current.tables.files, options.compact_after_tables)
     };
     let merged_l0 = flush_plan.is_some();
     if let Some(plan) = flush_plan {
@@ -1919,8 +1995,8 @@ fn compact_background(
             return Ok(true);
         }
     }
-    // A flush can trigger one L0 merge and one promotion. When there are no
-    // more flushes queued, perform one job at a time and recheck the queue.
+    // An explicit flush gives one L0 merge and one promotion a turn.
+    // The compactor otherwise selects one job at a time from the latest manifest.
     let promotion = {
         let current = state.read().unwrap_or_else(|p| p.into_inner());
         CompactionPlan::promotion(&current.tables.files)
@@ -2347,6 +2423,55 @@ mod manifest_recovery_tests {
     }
 
     #[test]
+    fn flushing_during_a_compaction_keeps_the_newer_table() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "kvraft-flush-during-compaction-{}",
+            std::process::id()
+        ));
+        let options = StoreOptions {
+            memtable_bytes: 1,
+            compact_after_tables: 2,
+        };
+        let store = Store::open(&path, options)?;
+        let exclusive = store.compaction.exclusive.lock().unwrap();
+        let wait_for_flush_count = |count| -> io::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let stats = store.stats()?;
+                assert!(!stats.flush_failed);
+                if !stats.flush_pending && stats.maintenance.flush_count == count {
+                    return Ok(());
+                }
+                assert!(Instant::now() < deadline, "flush waited behind compaction");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        store.put(b"key", b"old")?;
+        wait_for_flush_count(1)?;
+        store.delete(b"key")?;
+        wait_for_flush_count(2)?;
+        let plan = CompactionPlan::level_zero(&store.state.read().unwrap().tables.files, 2)
+            .expect("two flushed Level 0 inputs");
+        assert!(!plan.keep_tombstones);
+
+        store.put(b"key", b"new")?;
+        wait_for_flush_count(3)?;
+        execute_background_merge(&store.state, &path, plan)?;
+        assert_eq!(store.stats()?.sstable_count, 1);
+        assert_eq!(store.get(b"key")?.as_deref(), Some(b"new".as_slice()));
+        drop(exclusive);
+        drop(store);
+
+        let store = Store::open(&path, options)?;
+        assert_eq!(store.get(b"key")?.as_deref(), Some(b"new".as_slice()));
+        assert_eq!(store.stats()?.sequence, 3);
+        drop(store);
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn replacing_with_an_oversized_snapshot_wakes_the_idle_compactor() -> io::Result<()> {
         let path =
             std::env::temp_dir().join(format!("kvraft-snapshot-compaction-{}", std::process::id()));
@@ -2505,7 +2630,7 @@ mod manifest_recovery_tests {
                 Sstable::create(&directory, id, level, &entries)?;
             }
             let store = Store::open(&directory, StoreOptions::default())?;
-            let _compaction = store.compaction.lock().unwrap();
+            let _compaction = store.compaction.exclusive.lock().unwrap();
             let plan = {
                 let mut state = store.state.write().unwrap();
                 // Exercise normal byte-based selection without writing 400 MiB.

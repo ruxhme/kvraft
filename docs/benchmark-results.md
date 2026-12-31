@@ -697,3 +697,25 @@ Two live replicas installed a 65,559,036-byte snapshot on a fresh third replica.
 | Follower | 131.8–132.5 MiB | 9.7–9.9 MiB |
 
 One mixed-version sample ran in each direction between the baseline and streaming builds. All six runs installed byte-identical snapshots and verified all 1,000 values. In one streaming run, killing the original leader elected a replacement that acknowledged another write. The follower verified the fixture and the post-failover write after restarting. [Raw samples](verification/single-frame-snapshot-memory.json) · [Snapshot design](architecture.md#raft-state-and-protocol)
+
+### Independent flush and compaction workers
+
+The standalone storage probe seeds 512 keys with 64 KiB values, then starts eight clients that issue 5,120 updates and deletes in total. The MemTable flush threshold is 2 MiB and the Level 0 trigger is four files. The probe measures foreground throughput and per-mutation latency. It separately measures elapsed time through a final manual compaction. After reopening the store it checks all 512 keys, including expected deletions. [Compaction probe](../examples/compaction-pressure.rs)
+
+Build the probe against each revision with the same toolchain, then run it on fresh directories in baseline, candidate, candidate, baseline order. For the baseline, use the probe source from this change with the v0.1.2 engine.
+
+    cargo build --release --locked --example compaction-pressure
+    KVRAFT_WAL_BACKEND=blocking target/release/examples/compaction-pressure target/pressure-sample
+
+| Saturated write workload | v0.1.2 ops/s | Separate workers ops/s | v0.1.2 write p99 | Separate workers write p99 |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, blocking WAL | 288–536 | 289–418 | 138–254 ms | 225–349 ms |
+| Linux ARM64 guest, io_uring WAL | 845–1,565 | 1,009–1,818 | 64–145 ms | 68–79 ms |
+
+Every run reopened and verified the expected state. All eight samples completed 151 flushes and 38 compactions. On Linux, the candidate completed the foreground workload and final compaction in 2.87–5.17 s, compared with 3.36–6.11 s for the baseline. The macOS candidate had a higher p99 in both comparisons. The two baseline repeats varied substantially on each platform.
+
+For a targeted promotion sample, the probe seeds a 160 MiB Level 1 snapshot table and waits until the compactor creates its first Level 2 output. It issues one 64 KiB write that immediately schedules a flush and measures until the flush publication counter advances.
+
+    KVRAFT_WAL_BACKEND=blocking target/release/examples/compaction-pressure target/promotion-sample promotion
+
+On the Mac, v0.1.2 published the flush after the promotion, in 533–632 ms. The candidate published the flush in 28–31 ms while the promotion was still running. Each run verified all 2,561 keys after reopening. These samples measure a flush during an existing promotion. The saturated workload above captures the effects of sharing one storage device under sustained pressure. [Raw samples](verification/compaction-pressure.json)

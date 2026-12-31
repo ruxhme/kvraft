@@ -1,0 +1,209 @@
+{
+  "baseline_commit": "3f34a9eecad803af1e016989af894db863201f2c",
+  "host_cpu": "Apple M2",
+  "saturated": {
+    "macos": {
+      "wal_backend": "blocking",
+      "binary_sha256": {
+        "baseline": "d5b7aaef04db5927cb450a8ac47bb749756b79b66960efc9025985a27f6ba2c2",
+        "candidate": "9e01945c10aec96cf57d67278cb849a76d5dd1dcbbea964403767edf3d9b45fc"
+      },
+      "samples": [
+        {
+          "sample": "baseline-a",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "blocking",
+          "ops_per_s": 535.51,
+          "foreground_ms": 9561.0,
+          "through_compaction_ms": 9696.38,
+          "p50_ms": 6.992,
+          "p99_ms": 138.153,
+          "p999_ms": 147.906,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1472145729,
+          "compaction_output_bytes": 1163703451
+        },
+        {
+          "sample": "candidate-a",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "blocking",
+          "ops_per_s": 417.86,
+          "foreground_ms": 12252.94,
+          "through_compaction_ms": 12985.49,
+          "p50_ms": 9.266,
+          "p99_ms": 225.007,
+          "p999_ms": 370.996,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1472342526,
+          "compaction_output_bytes": 1163900186
+        },
+        {
+          "sample": "candidate-b",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "blocking",
+          "ops_per_s": 288.82,
+          "foreground_ms": 17727.39,
+          "through_compaction_ms": 18314.68,
+          "p50_ms": 13.165,
+          "p99_ms": 349.051,
+          "p999_ms": 463.56,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1471752215,
+          "compaction_output_bytes": 1163309981
+        },
+        {
+          "sample": "baseline-b",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "blocking",
+          "ops_per_s": 288.0,
+          "foreground_ms": 17778.04,
+          "through_compaction_ms": 18048.51,
+          "p50_ms": 11.229,
+          "p99_ms": 253.823,
+          "p999_ms": 511.255,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1471817812,
+          "compaction_output_bytes": 1163375558
+        }
+      ]
+    },
+    "linux_vm": {
+      "wal_backend": "io_uring",
+      "binary_sha256": {
+        "baseline": "cf4ee5739ba5627b3ea58238eee8268441792c595b523641750aa73103f5bbf6",
+        "candidate": "572ad6851b87575dedfa5693685b9e2632c9d80f92288b2d7f81c20c76d5f3c0"
+      },
+      "samples": [
+        {
+          "sample": "baseline-a",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "io_uring",
+          "ops_per_s": 1565.1,
+          "foreground_ms": 3271.35,
+          "through_compaction_ms": 3357.79,
+          "p50_ms": 1.465,
+          "p99_ms": 63.677,
+          "p999_ms": 103.244,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1473522848,
+          "compaction_output_bytes": 1165080597
+        },
+        {
+          "sample": "candidate-a",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "io_uring",
+          "ops_per_s": 1817.88,
+          "foreground_ms": 2816.47,
+          "through_compaction_ms": 2869.91,
+          "p50_ms": 1.834,
+          "p99_ms": 67.731,
+          "p999_ms": 93.683,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1472604818,
+          "compaction_output_bytes": 1164162501
+        },
+        {
+          "sample": "candidate-b",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "io_uring",
+          "ops_per_s": 1008.52,
+          "foreground_ms": 5076.73,
+          "through_compaction_ms": 5173.43,
+          "p50_ms": 1.796,
+          "p99_ms": 78.72,
+          "p999_ms": 1031.602,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1472408013,
+          "compaction_output_bytes": 1163965765
+        },
+        {
+          "sample": "baseline-b",
+          "workers": 8,
+          "operations": 5120,
+          "verified_keys": 512,
+          "value_bytes": 65536,
+          "wal_backend": "io_uring",
+          "ops_per_s": 845.07,
+          "foreground_ms": 6058.7,
+          "through_compaction_ms": 6112.03,
+          "p50_ms": 1.673,
+          "p99_ms": 144.538,
+          "p999_ms": 648.954,
+          "flushes": 151,
+          "compactions": 38,
+          "compaction_input_bytes": 1472998237,
+          "compaction_output_bytes": 1164555969
+        }
+      ]
+    }
+  },
+  "promotion_macos": {
+    "wal_backend": "blocking",
+    "binary_sha256": {
+      "baseline": "2339262adc5ecf45451c7b81af50b46abf36c6b716661f2688c2204ac3558ab9",
+      "candidate": "33c30e6b3f3e61a03acbdbbc62df326c96886a06f00fc4dd99710e43d171fa48"
+    },
+    "samples": [
+      {
+        "sample": "baseline-a",
+        "wal_backend": "blocking",
+        "flush_ms": 532.82,
+        "promotion_ms": 532.82,
+        "promotion_published_at_flush": true,
+        "verified_keys": 2561
+      },
+      {
+        "sample": "candidate-a",
+        "wal_backend": "blocking",
+        "flush_ms": 27.697,
+        "promotion_ms": 530.752,
+        "promotion_published_at_flush": false,
+        "verified_keys": 2561
+      },
+      {
+        "sample": "candidate-b",
+        "wal_backend": "blocking",
+        "flush_ms": 30.697,
+        "promotion_ms": 488.808,
+        "promotion_published_at_flush": false,
+        "verified_keys": 2561
+      },
+      {
+        "sample": "baseline-b",
+        "wal_backend": "blocking",
+        "flush_ms": 632.464,
+        "promotion_ms": 632.465,
+        "promotion_published_at_flush": true,
+        "verified_keys": 2561
+      }
+    ]
+  }
+}

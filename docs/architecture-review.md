@@ -1,6 +1,6 @@
 # Architecture review
 
-This maps sections 4.1–4.3 of the original four-page Project 3 design brief to the implementation and release evidence. The core storage, consensus, and evaluation components are implemented. The review also records the deployment assumptions and the remaining reliability work.
+This maps sections 4.1–4.3 of the original four-page Project 3 design brief to the implementation and release evidence. Version 0.1.2 covers the core storage, consensus, and evaluation requirements. The review also records differences from the design and follow-up work.
 
 | Original requirement | Implementation and verification |
 | --- | --- |
@@ -13,11 +13,11 @@ This maps sections 4.1–4.3 of the original four-page Project 3 design brief to
 | Membership changes and lagging-replica recovery | Registered learners catch up before a joint configuration enters the log. Both voter majorities must agree during the joint phase. The release tests exercise loss of either majority and rejoin through snapshot installation. [Membership operations](operations.md#changing-raft-voters) · [Cluster tests](../tests/raft_cluster.rs) |
 | Client request deduplication | Sequenced mutations retain the last accepted sequence and commit index for each client. The mixed failover harness replays the last mutation for every worker after leader crashes and after a full restart. [Raft retry semantics](architecture.md#raft-state-and-protocol) · [Sustained failover](benchmark-results.md#sustained-64-kib-mixed-workload-through-leader-crashes) |
 | Integrated YCSB and simulated failures | Workloads A, B, C, and E use the pinned 0.17.0 client. The live harness exercises partitions and lost replies. A sustained mixed workload verifies the acknowledged state after repeated leader exits and a full restart. [YCSB commands](operations.md#ycsb-workloads-a-b-c-and-e) · [Sustained failover](benchmark-results.md#sustained-64-kib-mixed-workload-through-leader-crashes) |
-| Build and release pipeline | The workflow defines release tests and a live failover demo for Linux with either WAL backend and for macOS with the blocking WAL. The published release contains a source archive, both native ARM64 archives, and SHA-256 checksums. [CI workflow](../.github/workflows/ci.yml) · [GitHub release](release.md#github-release-and-ci) |
+| Build and release pipeline | The workflow defines release tests and a live failover demo for Linux with either WAL backend and for macOS with the blocking WAL. The published release contains a source archive, both native ARM64 archives, and SHA-256 checksums. [CI workflow](../.github/workflows/ci.yml) · [Release notes](release.md) |
 
 ## Differences from the brief
 
-- **Compaction scheduling (4.1).** The worker checks for compaction after opening a store and after each MemTable flush. Snapshot replacement and manual compaction wake the worker. During idle periods, it processes additional jobs until levels meet their configured budgets. Queued flushes have priority between idle jobs. The brief presents eBPF offload as exploratory. Compaction runs in userspace. [Storage engine](architecture.md#storage-engine)
+- **Compaction scheduling (4.1).** Version 0.1.2 runs flush and compaction on one worker. The follow-up gives each its own worker so a running merge can overlap a MemTable flush. At twice the Level 0 compaction trigger, the flusher gives eligible Level 0 compaction a turn before publishing another table. The brief presents eBPF offload as exploratory. Compaction runs in userspace. [Storage engine](architecture.md#storage-engine) · [Compaction pressure benchmark](benchmark-results.md#independent-flush-and-compaction-workers)
 - **Read routing (4.2).** Default reads go through the leader as specified. Opt-in follower reads obtain a fresh read index from the leader and wait for local application. [Read paths](architecture.md#request-path)
 - **Performance evidence (4.3).** The four-way YCSB comparison graphs throughput and p99 for both WAL backends and both MemTable implementations. SkipMap with io_uring averaged 3.4% higher throughput than a locked BTreeMap with the blocking WAL, with overlapping per-run ranges. The locked BTreeMap with io_uring led this workload. [Matched YCSB results](benchmark-results.md#linux-wal-and-memtable-comparison)
 
