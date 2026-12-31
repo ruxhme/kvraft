@@ -996,17 +996,7 @@ impl RaftPersistence {
         let mut new_offsets = Vec::with_capacity(entries.len());
         let result = (|| {
             self.log_file.seek(SeekFrom::Start(old_len))?;
-            for entry in entries {
-                write_log_entry(&mut self.log_file, entry)?;
-                let offset = self.log_file.stream_position()?;
-                if offset > MAX_RAFT_LOG_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "Raft log reached its configured size limit",
-                    ));
-                }
-                new_offsets.push(offset);
-            }
+            write_log_entries(&mut self.log_file, old_len, entries, &mut new_offsets)?;
             self.log_file.sync_data()
         })();
         if let Err(error) = result {
@@ -4541,42 +4531,71 @@ fn write_log_file(
     offsets.push(LOG_HEADER_BYTES);
     let mut previous_term = base_term;
     for entry in entries {
-        validate_command(&entry.command)?;
         if entry.term == 0 || entry.term < previous_term {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Raft journal terms are not monotonic from its base",
             ));
         }
-        write_log_entry(&mut file, entry)?;
-        let offset = file.stream_position()?;
-        if offset > MAX_RAFT_LOG_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "Raft log reached its configured size limit",
-            ));
-        }
-        offsets.push(offset);
         previous_term = entry.term;
     }
+    write_log_entries(&mut file, LOG_HEADER_BYTES, entries, &mut offsets)?;
     file.sync_all()?;
     Ok(offsets)
 }
 
-fn write_log_entry(file: &mut File, entry: &LogEntry) -> io::Result<()> {
+fn write_log_entries(
+    file: &mut File,
+    mut offset: u64,
+    entries: &[LogEntry],
+    offsets: &mut Vec<u64>,
+) -> io::Result<()> {
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut frame = Vec::new();
+    let result = (|| {
+        for entry in entries {
+            offset = write_log_entry(&mut writer, entry, &mut frame, offset)?;
+            offsets.push(offset);
+        }
+        writer.flush()
+    })();
+    // The caller owns rollback or publication. Discard buffered bytes on an
+    // error so dropping the writer cannot issue an extra write.
+    let _ = writer.into_parts();
+    result
+}
+
+fn write_log_entry(
+    writer: &mut impl Write,
+    entry: &LogEntry,
+    frame: &mut Vec<u8>,
+    offset: u64,
+) -> io::Result<u64> {
     validate_command(&entry.command)?;
-    let command_len = command_encoded_len(&entry.command)?;
-    let body_len = command_len
-        .checked_add(8)
+    let capacity = command_encoded_len(&entry.command)?
+        .checked_add(16)
         .ok_or_else(|| io::Error::other("Raft log entry size overflow"))?;
-    let body_len = u32::try_from(body_len)
+    frame.clear();
+    frame.reserve_exact(capacity);
+    frame.extend_from_slice(&[0; 4]);
+    frame.extend_from_slice(&entry.term.to_be_bytes());
+    encode_command(frame, &entry.command)?;
+    let body_len = u32::try_from(frame.len() - 4)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Raft log entry is too large"))?;
-    let mut body = Vec::with_capacity(body_len as usize);
-    body.extend_from_slice(&entry.term.to_be_bytes());
-    encode_command(&mut body, &entry.command)?;
-    file.write_all(&body_len.to_be_bytes())?;
-    file.write_all(&body)?;
-    file.write_all(&crc32(&body).to_be_bytes())
+    let checksum = crc32(&frame[4..]);
+    frame[..4].copy_from_slice(&body_len.to_be_bytes());
+    frame.extend_from_slice(&checksum.to_be_bytes());
+    let end = offset
+        .checked_add(frame.len() as u64)
+        .filter(|&end| end <= MAX_RAFT_LOG_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "Raft log reached its configured size limit",
+            )
+        })?;
+    writer.write_all(frame)?;
+    Ok(end)
 }
 
 fn rewrite_log_file(
@@ -5009,6 +5028,50 @@ mod applied_checkpoint_tests {
     }
 
     #[test]
+    fn journal_append_rolls_back_a_partially_written_batch() -> io::Result<()> {
+        let directory = test_directory("journal-rollback")?;
+        let first = LogEntry {
+            term: 1,
+            command: Command::Put(b"existing".to_vec(), b"value".to_vec()),
+        };
+        let (mut persistence, _, _, _, _, _, _) = RaftPersistence::open(&directory)?;
+        persistence.persist(1, None, std::slice::from_ref(&first), None)?;
+        let path = directory.join("raft.log");
+        let original = fs::read(&path)?;
+        let offsets = persistence.log_offsets.clone();
+        let syncs = persistence.log_syncs;
+        let records_synced = persistence.log_entries_synced;
+
+        let large = LogEntry {
+            term: 1,
+            command: Command::Put(b"large".to_vec(), vec![7; 96 * 1024]),
+        };
+        let invalid = LogEntry {
+            term: 1,
+            command: Command::Delete(Vec::new()),
+        };
+        // The first frame is larger than the write buffer, so the second
+        // frame fails validation after bytes have reached the file.
+        let error = persistence
+            .append_log(&[large.clone(), invalid])
+            .unwrap_err();
+        assert!(error.to_string().contains("non-empty keys"));
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(persistence.log_offsets, offsets);
+        assert_eq!(persistence.log_syncs, syncs);
+        assert_eq!(persistence.log_entries_synced, records_synced);
+
+        persistence.append_log(std::slice::from_ref(&large))?;
+        let offsets = persistence.log_offsets.clone();
+        drop(persistence);
+        let (_, _, entries, reopened_offsets) = read_log(&path)?;
+        assert_eq!(entries, [first, large]);
+        assert_eq!(reopened_offsets, offsets);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn legacy_v1_journal_remains_readable_and_rewrites_as_v2() -> io::Result<()> {
         let directory = test_directory("legacy-journal")?;
         let entry = LogEntry {
@@ -5019,7 +5082,7 @@ mod applied_checkpoint_tests {
         let mut file = File::create(&log_path)?;
         file.write_all(LOG_MAGIC_V1)?;
         file.write_all(&crc32(LOG_MAGIC_V1).to_be_bytes())?;
-        write_log_entry(&mut file, &entry)?;
+        write_log_entry(&mut file, &entry, &mut Vec::new(), LEGACY_LOG_HEADER_BYTES)?;
         file.sync_all()?;
         drop(file);
         write_meta(&directory, 1, None)?;
@@ -5059,6 +5122,59 @@ mod applied_checkpoint_tests {
         let reopen_result = RaftPersistence::open(&directory);
         assert!(matches!(reopen_result, Err(error) if error.to_string().contains("checksum")));
         fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "writes and times journal fixtures"]
+    fn journal_write_probe() -> io::Result<()> {
+        for (value_bytes, groups, batch_size) in [(64, 256, 64), (64 * 1024, 32, 16)] {
+            let directory = test_directory("journal-write-probe")?;
+            let entries: Vec<_> = (0..groups * batch_size)
+                .map(|index| LogEntry {
+                    term: 1,
+                    command: Command::Put(
+                        (index as u64).to_be_bytes().to_vec(),
+                        vec![index as u8; value_bytes],
+                    ),
+                })
+                .collect();
+            let mut persistence = RaftPersistence::create(&directory, 1, None, &[])?;
+            let started = Instant::now();
+            for batch in entries.chunks(batch_size) {
+                persistence.append_log(batch)?;
+            }
+            let append = started.elapsed();
+            let append_offsets = persistence.log_offsets.clone();
+            drop(persistence);
+
+            let path = directory.join("raft.log");
+            let bytes = fs::read(&path)?;
+            let bytes_len = bytes.len();
+            let checksum = crc32(&bytes);
+            drop(bytes);
+            let (_, _, reopened, offsets) = read_log(&path)?;
+            assert_eq!(reopened, entries);
+            assert_eq!(offsets, append_offsets);
+            assert_eq!(offsets.last().copied(), Some(bytes_len as u64));
+            drop(reopened);
+
+            let started = Instant::now();
+            let rewrite_offsets = rewrite_log_file(&directory, 0, 0, &entries)?;
+            let rewrite = started.elapsed();
+            let (_, _, reopened, offsets) = read_log(&path)?;
+            assert_eq!(reopened, entries);
+            assert_eq!(rewrite_offsets, append_offsets);
+            assert_eq!(offsets, rewrite_offsets);
+            assert_eq!(crc32(&fs::read(&path)?), checksum);
+            println!(
+                "journal_probe=value-bytes-{value_bytes} entries={} groups={groups} batch_size={batch_size} journal_bytes={bytes_len} journal_crc={checksum:08x} append_ms={:.3} rewrite_ms={:.3}",
+                reopened.len(),
+                append.as_secs_f64() * 1000.0,
+                rewrite.as_secs_f64() * 1000.0,
+            );
+            fs::remove_dir_all(directory)?;
+        }
         Ok(())
     }
 
