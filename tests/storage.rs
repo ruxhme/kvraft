@@ -261,20 +261,58 @@ fn wal_recovers_records_and_truncates_an_incomplete_tail() -> io::Result<()> {
     let store = Store::open(directory.path(), options())?;
     store.put(b"alpha", b"one")?;
     store.put(b"beta", b"two")?;
+    let large = vec![17; 96 * 1024];
+    store.put(b"large", &large)?;
     let active_wal = wal_path(directory.path());
+    let valid_length = fs::metadata(&active_wal)?.len() as usize;
+    store.put(b"unfinished", &large)?;
     drop(store);
 
-    let valid_length = fs::metadata(&active_wal)?.len();
-    OpenOptions::new()
-        .append(true)
-        .open(&active_wal)?
-        .write_all(&[0, 0, 0])?;
+    let wal = fs::read(&active_wal)?;
+    for end in [valid_length + 3, valid_length + 40, wal.len() - 1] {
+        fs::write(&active_wal, &wal[..end])?;
+        let recovered = Store::open(directory.path(), options())?;
+        assert_eq!(recovered.get(b"alpha")?, Some(b"one".to_vec()));
+        assert_eq!(recovered.get(b"beta")?, Some(b"two".to_vec()));
+        assert_eq!(recovered.get(b"large")?.as_ref(), Some(&large));
+        assert_eq!(recovered.get(b"unfinished")?, None);
+        assert_eq!(fs::metadata(&active_wal)?.len(), valid_length as u64);
+        assert_eq!(recovered.put(b"gamma", b"three")?, 4);
+        drop(recovered);
 
-    let recovered = Store::open(directory.path(), options())?;
-    assert_eq!(recovered.get(b"alpha")?, Some(b"one".to_vec()));
-    assert_eq!(recovered.get(b"beta")?, Some(b"two".to_vec()));
-    assert_eq!(fs::metadata(&active_wal)?.len(), valid_length);
-    recovered.put(b"gamma", b"three")?;
+        let reopened = Store::open(directory.path(), options())?;
+        assert_eq!(reopened.get(b"gamma")?, Some(b"three".to_vec()));
+        assert_eq!(reopened.get(b"unfinished")?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn wal_checksums_checkpointed_segments_before_skipping_their_records() -> io::Result<()> {
+    let directory = TempDir::new();
+    let store = Store::open(directory.path(), options())?;
+    store.put(b"deleted", b"old")?;
+    let retired_path = wal_path(directory.path());
+    let mut retired_segment = fs::read(&retired_path)?;
+    store.delete(b"deleted")?;
+    store.flush()?;
+    store.put(b"live", b"new")?;
+    drop(store);
+
+    // A retired segment can still exist after a crash following publication.
+    fs::write(&retired_path, &retired_segment)?;
+    let reopened = Store::open(directory.path(), options())?;
+    assert_eq!(reopened.get(b"deleted")?, None);
+    assert_eq!(reopened.get(b"live")?, Some(b"new".to_vec()));
+    assert_eq!(reopened.stats()?.sequence, 3);
+    drop(reopened);
+
+    *retired_segment.last_mut().unwrap() ^= 1;
+    fs::write(&retired_path, &retired_segment)?;
+    let error = Store::open(directory.path(), options()).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("checksum"));
+    assert_eq!(fs::read(&retired_path)?, retired_segment);
     Ok(())
 }
 
