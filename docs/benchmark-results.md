@@ -762,3 +762,30 @@ The dense probe uses eight writers and overlaps the same keyspace. The short run
 | Linux ARM64 guest, 5,120 mutations | 1,329 | 1,263 | 59.1 ms | 56.4 ms |
 
 The separate 160 MiB promotion probe verified flush publication before the promotion finished on both builds in every trial. Each trial checked all 2,561 keys after reopening. [Raw samples and binary checksums](verification/sparse-compaction.json)
+
+### Per-key tombstone reclamation
+
+The delete probe promotes a 42 MiB table into Level 2 and adds 2,048 keys in two ranges outside it. It deletes all 2,048 edge keys and two Level 2 keys, using four batches of 512 edge deletes with explicit flushes. Each sample measures the resulting Level 0 compaction and verifies all 2,720 keys after reopening. The baseline is the merge of the sparse compaction change into `main`. Both builds use the same probe source and separate build directories. Four samples per build run in `ABBA BAAB` order on each platform.
+
+    cargo build --release --locked --example compaction-pressure
+    KVRAFT_WAL_BACKEND=blocking target/release/examples/compaction-pressure target/tombstone-sample tombstones
+
+On Linux, build with `--features uring` and use `KVRAFT_WAL_BACKEND=io_uring`.
+
+The compaction took 2,414,659 bytes of input in every sample. Output fell from 1,139,626 bytes to 1,663 bytes on both platforms, a 99.85% reduction. The updated build kept the two tombstones needed to mask retained Level 2 values.
+
+| Delete workload | Baseline median compaction | Updated median compaction | Baseline median delete and flush | Updated median delete and flush |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, blocking WAL | 20.49 ms | 15.08 ms | 192.01 ms | 192.83 ms |
+| Linux ARM64 guest, io_uring WAL | 4.92 ms | 2.29 ms | 37.39 ms | 35.30 ms |
+
+Each dense comparison used two samples per build. The short comparison ran 5,120 mutations per sample in baseline, updated, updated, baseline order. The longer comparison doubled `OPERATIONS_PER_WORKER` to 1,280 in both copies of the probe and reversed the order. The short dense runs had higher median p99 on the updated build, while the longer runs had lower median p99 on both platforms. Median dense compaction bytes differed by less than 0.1% in each comparison.
+
+| Dense workload | Baseline median ops/s | Updated median ops/s | Baseline median p99 | Updated median p99 |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, 5,120 mutations | 533 | 454 | 191.5 ms | 236.1 ms |
+| macOS ARM64, 10,240 mutations | 466 | 588 | 185.6 ms | 174.1 ms |
+| Linux ARM64 guest, 5,120 mutations | 2,007 | 1,872 | 28.9 ms | 41.8 ms |
+| Linux ARM64 guest, 10,240 mutations | 1,487 | 1,614 | 58.2 ms | 45.1 ms |
+
+The sparse probe measured identical compaction bytes for both builds. Median write-plus-flush throughput moved from 36.3 to 35.7 ops/s on macOS and from 326.8 to 270.6 ops/s in the Linux guest. In every promotion trial, the flush published before the promotion finished, and all 2,561 keys were verified after reopening. [Raw samples and binary checksums](verification/compaction-tombstones.json)
