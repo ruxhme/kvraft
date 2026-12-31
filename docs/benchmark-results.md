@@ -789,3 +789,21 @@ Each dense comparison used two samples per build. The short comparison ran 5,120
 | Linux ARM64 guest, 10,240 mutations | 1,487 | 1,614 | 58.2 ms | 45.1 ms |
 
 The sparse probe measured identical compaction bytes for both builds. Median write-plus-flush throughput moved from 36.3 to 35.7 ops/s on macOS and from 326.8 to 270.6 ops/s in the Linux guest. In every promotion trial, the flush published before the promotion finished, and all 2,561 keys were verified after reopening. [Raw samples and binary checksums](verification/compaction-tombstones.json)
+
+### Buffered WAL recovery
+
+The recovery probe seeds two single-segment WAL fixtures using the baseline engine at `0c9b86a`. The small fixture has 262,144 records and 512 distinct keys. The large fixture has 1,024 records and 256 distinct keys. Values are 64 bytes and 64 KiB respectively, with deletes mixed in. Both builds use identical probe source and separate build directories. After a warm-up open for each build, each pair runs four samples per build in `ABBA BAAB` order. In each comparison, both builds reopen the same fixture, and the fixture checksum is checked again after the runs.
+
+    cargo build --release --locked --example wal-recovery
+    KVRAFT_WAL_BACKEND=blocking target/release/examples/wal-recovery target/wal-small seed small
+    KVRAFT_WAL_BACKEND=blocking target/release/examples/wal-recovery target/wal-small reopen small
+
+Use `large` for the second fixture and a fresh seed directory. For Linux io_uring, build with `--features uring` and set `KVRAFT_WAL_BACKEND=io_uring`. The same buffered reader replays the WAL under both backends.
+
+| Warm-cache environment | Small baseline | Small buffered | Large baseline | Large buffered |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, blocking WAL | 588.25 ms | 55.20 ms | 21.80 ms | 20.34 ms |
+| Linux ARM64 guest, blocking WAL | 345.93 ms | 44.61 ms | 19.60 ms | 19.13 ms |
+| Linux ARM64 guest, io_uring WAL | 345.71 ms | 45.32 ms | 20.30 ms | 20.00 ms |
+
+The table reports median `Store::open` time, including record validation, MemTable rebuild, and worker startup. Each run then verifies every key and the final sequence number. The fixtures were byte-identical on macOS and Linux. [Raw samples, fixture checksums and binary checksums](verification/wal-recovery.json)

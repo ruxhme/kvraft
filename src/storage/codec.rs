@@ -1,5 +1,4 @@
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 
 pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -147,13 +146,6 @@ pub(super) fn read_block_record<'a>(block: &mut &'a [u8]) -> io::Result<Option<R
     Ok(Some(record))
 }
 
-pub fn read_record(file: &mut File, position: &mut u64, end: u64) -> io::Result<Option<Record>> {
-    if *position < end {
-        file.seek(SeekFrom::Start(*position))?;
-    }
-    read_record_sequential(file, position, end)
-}
-
 pub(super) fn read_record_sequential(
     reader: &mut impl Read,
     position: &mut u64,
@@ -183,6 +175,17 @@ pub(super) fn read_record_ref<'a>(
     if frame_len > remaining {
         return Err(invalid("truncated record frame"));
     }
+    let record = read_record_body(reader, body_len, body)?;
+    *position += frame_len;
+    Ok(Some(record))
+}
+
+// The caller checks the declared length and file bounds before reading the body.
+pub(super) fn read_record_body<'a>(
+    reader: &mut impl Read,
+    body_len: usize,
+    body: &'a mut Vec<u8>,
+) -> io::Result<RecordRef<'a>> {
     if body.capacity() < body_len {
         *body = vec![0; body_len];
     } else {
@@ -191,9 +194,7 @@ pub(super) fn read_record_ref<'a>(
     reader.read_exact(body)?;
     let mut crc_bytes = [0u8; 4];
     reader.read_exact(&mut crc_bytes)?;
-    let record = decode_checked(body, crc_bytes)?;
-    *position += frame_len;
-    Ok(Some(record))
+    decode_checked(body, crc_bytes)
 }
 
 pub(crate) struct Crc32(u32);

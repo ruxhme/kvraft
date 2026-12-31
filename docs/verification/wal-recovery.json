@@ -1,0 +1,578 @@
+{
+  "baseline_commit": "0c9b86a8aa634b73dbb7638114d88e6d38249236",
+  "candidate_commit": "564b9d01ee269bf9c4afd758773185c472470711",
+  "macos": {
+    "environment": "Apple M2, macOS 27.3 (26C62), Rust 1.96.0",
+    "runs": {
+      "blocking": {
+        "probe_binary_sha256": {
+          "baseline": "f11df8bba8daf5e66b5beab743d50191e8a1a4c43d6e37d1d1ac3c5a33e6efa0",
+          "candidate": "de9b08785565d2134e70f165dab41317b3fab0213f6dc8ad148857a33f3a79fe"
+        },
+        "fixtures": {
+          "small": "b70fc87ee08f711fce004f4008e74c71084a15755f1adb9b607e29119697d83c",
+          "large": "2618991de409eeeabb4dd5bf528d258901b4152c66be30b7bcf8728f5298eeff"
+        },
+        "samples": [
+          {
+            "sample": "1-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 585.114,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "2-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 55.605,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "3-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 55.048,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "4-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 589.207,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "5-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 54.142,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "6-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 587.283,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "7-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 590.477,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "8-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 55.347,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "9-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 21.735,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "10-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 20.783,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "11-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.706,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "12-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 21.874,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "13-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.893,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "14-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 21.872,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "15-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 20.835,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "16-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 20.864,
+            "shape": "large",
+            "build": "candidate"
+          }
+        ]
+      }
+    }
+  },
+  "linux": {
+    "environment": "Ubuntu 24.04 ARM64 Lima guest on the same Mac, 6.8.0-155-generic, Rust 1.88.0",
+    "runs": {
+      "io_uring": {
+        "probe_binary_sha256": {
+          "baseline": "32d91259e96de1868d8373137437045b1158244fcb371a98a21f8c4fa4c4bd5b",
+          "candidate": "eaf88c409f77087f7fe44caff042e8015e5042fa786b1964555d52cbd8828320"
+        },
+        "fixtures": {
+          "small": "b70fc87ee08f711fce004f4008e74c71084a15755f1adb9b607e29119697d83c",
+          "large": "2618991de409eeeabb4dd5bf528d258901b4152c66be30b7bcf8728f5298eeff"
+        },
+        "samples": [
+          {
+            "sample": "1-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 344.607,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "2-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 44.832,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "3-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 45.436,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "4-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 345.399,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "5-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 45.204,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "6-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 347.198,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "7-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 346.021,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "8-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "io_uring",
+            "recovery_ms": 46.442,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "9-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 20.229,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "10-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 19.971,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "11-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 19.996,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "12-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 20.237,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "13-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 20.175,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "14-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 20.361,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "15-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 21.018,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "16-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "io_uring",
+            "recovery_ms": 20.01,
+            "shape": "large",
+            "build": "candidate"
+          }
+        ]
+      },
+      "blocking": {
+        "probe_binary_sha256": {
+          "baseline": "32d91259e96de1868d8373137437045b1158244fcb371a98a21f8c4fa4c4bd5b",
+          "candidate": "eaf88c409f77087f7fe44caff042e8015e5042fa786b1964555d52cbd8828320"
+        },
+        "fixtures": {
+          "small": "b70fc87ee08f711fce004f4008e74c71084a15755f1adb9b607e29119697d83c",
+          "large": "2618991de409eeeabb4dd5bf528d258901b4152c66be30b7bcf8728f5298eeff"
+        },
+        "samples": [
+          {
+            "sample": "1-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 349.946,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "2-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 45.568,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "3-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 45.561,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "4-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 345.684,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "5-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 43.651,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "6-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 345.641,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "7-small-baseline",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 346.174,
+            "shape": "small",
+            "build": "baseline"
+          },
+          {
+            "sample": "8-small-candidate",
+            "records": 262144,
+            "verified_keys": 512,
+            "value_bytes": 64,
+            "wal_bytes": 23392512,
+            "wal_backend": "blocking",
+            "recovery_ms": 43.359,
+            "shape": "small",
+            "build": "candidate"
+          },
+          {
+            "sample": "9-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.444,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "10-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.21,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "11-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.08,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "12-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.528,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "13-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.171,
+            "shape": "large",
+            "build": "candidate"
+          },
+          {
+            "sample": "14-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.728,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "15-large-baseline",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.663,
+            "shape": "large",
+            "build": "baseline"
+          },
+          {
+            "sample": "16-large-candidate",
+            "records": 1024,
+            "verified_keys": 256,
+            "value_bytes": 65536,
+            "wal_bytes": 63206400,
+            "wal_backend": "blocking",
+            "recovery_ms": 19.038,
+            "shape": "large",
+            "build": "candidate"
+          }
+        ]
+      }
+    }
+  }
+}

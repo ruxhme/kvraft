@@ -1,4 +1,4 @@
-use super::codec::{MAX_RECORD_BYTES, Record, crc32, invalid, read_record};
+use super::codec::{MAX_RECORD_BYTES, Record, crc32, invalid, read_record_body};
 use super::sstable::{Sstable, SstableRangeIter, discover, range_buffer_bytes, sync_directory};
 use super::wal_io::{Mode as WalMode, Writer as WalWriter};
 use crate::directory_lock::DirectoryLock;
@@ -6,7 +6,7 @@ use crossbeam_skiplist::SkipMap;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -2389,42 +2389,36 @@ fn recover_wal(
     persisted_sequence: u64,
 ) -> io::Result<u64> {
     let end = wal.metadata()?.len();
+    wal.rewind()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, wal);
+    let mut body = Vec::new();
     let mut position = 0;
-    while position < end {
+    while end - position >= 4 {
         let remaining = end - position;
-        if remaining < 4 {
-            break;
-        }
-        wal.seek(SeekFrom::Start(position))?;
         let mut len_bytes = [0u8; 4];
-        use std::io::Read;
-        wal.read_exact(&mut len_bytes)?;
+        reader.read_exact(&mut len_bytes)?;
         let body_len = u32::from_be_bytes(len_bytes) as usize;
-        if !(17..=super::codec::MAX_RECORD_BYTES).contains(&body_len) {
+        if !(17..=MAX_RECORD_BYTES).contains(&body_len) {
             return Err(invalid("WAL contains an invalid record length"));
         }
         let frame_len = 4 + body_len as u64 + 4;
         if frame_len > remaining {
             break;
         }
-        let mut frame_position = position;
-        let record = read_record(wal, &mut frame_position, end)?
-            .ok_or_else(|| invalid("WAL record disappeared during recovery"))?;
+        let record = read_record_body(&mut reader, body_len, &mut body)?;
+        position += frame_len;
         if record.key.is_empty() {
             return Err(invalid("WAL contains an empty key"));
         }
         *sequence = (*sequence).max(record.sequence);
-        if record.sequence <= persisted_sequence {
-            position = frame_position;
-            continue;
-        }
-        let replace = memtable
-            .get(&record.key)
-            .is_none_or(|current| record.sequence > current.sequence);
-        if replace {
+        if record.sequence > persisted_sequence
+            && memtable
+                .get(record.key)
+                .is_none_or(|current| record.sequence > current.sequence)
+        {
+            let record = record.into_owned();
             memtable.insert(record.key.clone(), record);
         }
-        position = frame_position;
     }
     Ok(position)
 }
