@@ -4551,10 +4551,10 @@ fn write_log_entries(
     offsets: &mut Vec<u64>,
 ) -> io::Result<()> {
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    let mut body = Vec::new();
+    let mut frame = Vec::new();
     let result = (|| {
         for entry in entries {
-            offset = write_log_entry(&mut writer, entry, &mut body, offset)?;
+            offset = write_log_entry(&mut writer, entry, &mut frame, offset)?;
             offsets.push(offset);
         }
         writer.flush()
@@ -4568,21 +4568,25 @@ fn write_log_entries(
 fn write_log_entry(
     writer: &mut impl Write,
     entry: &LogEntry,
-    body: &mut Vec<u8>,
+    frame: &mut Vec<u8>,
     offset: u64,
 ) -> io::Result<u64> {
     validate_command(&entry.command)?;
     let capacity = command_encoded_len(&entry.command)?
-        .checked_add(8)
+        .checked_add(16)
         .ok_or_else(|| io::Error::other("Raft log entry size overflow"))?;
-    body.clear();
-    body.reserve_exact(capacity);
-    body.extend_from_slice(&entry.term.to_be_bytes());
-    encode_command(body, &entry.command)?;
-    let body_len = u32::try_from(body.len())
+    frame.clear();
+    frame.reserve_exact(capacity);
+    frame.extend_from_slice(&[0; 4]);
+    frame.extend_from_slice(&entry.term.to_be_bytes());
+    encode_command(frame, &entry.command)?;
+    let body_len = u32::try_from(frame.len() - 4)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Raft log entry is too large"))?;
+    let checksum = crc32(&frame[4..]);
+    frame[..4].copy_from_slice(&body_len.to_be_bytes());
+    frame.extend_from_slice(&checksum.to_be_bytes());
     let end = offset
-        .checked_add(u64::from(body_len) + 8)
+        .checked_add(frame.len() as u64)
         .filter(|&end| end <= MAX_RAFT_LOG_BYTES)
         .ok_or_else(|| {
             io::Error::new(
@@ -4590,9 +4594,7 @@ fn write_log_entry(
                 "Raft log reached its configured size limit",
             )
         })?;
-    writer.write_all(&body_len.to_be_bytes())?;
-    writer.write_all(body)?;
-    writer.write_all(&crc32(body).to_be_bytes())?;
+    writer.write_all(frame)?;
     Ok(end)
 }
 
