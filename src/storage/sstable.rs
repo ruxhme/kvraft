@@ -15,6 +15,8 @@ const HEADER_MAGIC: &[u8; 8] = b"P3SST002";
 const BLOCK_BYTES: u64 = 16 * 1024;
 const RANGE_BUFFER_BUDGET: usize = 2 * 1024 * 1024;
 const SEQUENTIAL_BUFFER_BYTES: usize = 64 * 1024;
+// Buffer several large records before each table write.
+const TABLE_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 pub(super) fn range_buffer_bytes(table_count: usize) -> usize {
     (RANGE_BUFFER_BUDGET / table_count.max(1)).min(BLOCK_BYTES as usize)
@@ -217,44 +219,89 @@ impl Sstable {
         level: u32,
         entries: impl ExactSizeIterator<Item = io::Result<impl Borrow<Record>>>,
     ) -> io::Result<Self> {
+        Self::write_table(directory, id, level, entries, true)
+    }
+
+    // The merge syncs the shared directory after preparing every output and
+    // before publishing a manifest that references any of them.
+    pub(super) fn create_compaction_output(
+        directory: &Path,
+        id: u64,
+        level: u32,
+        entries: &[(Vec<u8>, Record)],
+    ) -> io::Result<Self> {
+        Self::write_table(
+            directory,
+            id,
+            level,
+            entries.iter().map(|(_, record)| Ok(record)),
+            false,
+        )
+    }
+
+    fn write_table(
+        directory: &Path,
+        id: u64,
+        level: u32,
+        entries: impl ExactSizeIterator<Item = io::Result<impl Borrow<Record>>>,
+        sync_rename: bool,
+    ) -> io::Result<Self> {
         let final_path = table_path(directory, id, level);
         let temporary_path = directory.join(format!("table-{id:020}.tmp"));
-        let mut bloom = vec![0u8; bloom_size(entries.len())];
-        let mut sparse_index = Vec::new();
+        let entry_count = entries.len();
+        let mut bloom = vec![0u8; bloom_size(entry_count)];
+        let mut index = Vec::new();
         let mut layout = BlockLayout::default();
 
         let result = (|| {
             let file = OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&temporary_path)?;
-            let mut file = BufWriter::with_capacity(SEQUENTIAL_BUFFER_BYTES, file);
+            let mut file = BufWriter::with_capacity(TABLE_WRITE_BUFFER_BYTES, file);
             file.write_all(HEADER_MAGIC)?;
-            file.write_all(&(entries.len() as u64).to_be_bytes())?;
+            file.write_all(&(entry_count as u64).to_be_bytes())?;
             file.write_all(&(INDEX_STRIDE as u32).to_be_bytes())?;
             file.write_all(&(bloom.len() as u32).to_be_bytes())?;
             file.write_all(&[BLOOM_HASHES])?;
 
             let mut data_offset = HEADER_LEN;
+            let mut last_key = Vec::new();
+            let mut max_sequence = 0;
+            let mut written = 0;
             let mut frame = Vec::new();
             for record in entries {
                 let record = record?;
                 let record = record.borrow();
                 let key = &record.key;
+                if last_key.as_slice() >= key.as_slice() {
+                    return Err(invalid("SSTable keys must be nonempty and strictly sorted"));
+                }
+                if record.sequence == 0 {
+                    return Err(invalid("record sequence number must be non-zero"));
+                }
                 frame.clear();
                 encode_record_into(record, &mut frame)?;
                 if layout.push(frame.len() as u64, INDEX_STRIDE, false) {
-                    sparse_index.push((key.clone(), data_offset));
+                    index.push((key.clone(), data_offset));
                 }
                 add_bloom(&mut bloom, BLOOM_HASHES, key);
                 file.write_all(&frame)?;
                 data_offset += frame.len() as u64;
+                max_sequence = max_sequence.max(record.sequence);
+                last_key.clear();
+                last_key.extend_from_slice(key);
+                written += 1;
+            }
+            if written != entry_count {
+                return Err(invalid("SSTable entry count changed during creation"));
             }
 
             let index_offset = data_offset;
             let mut bloom_offset = index_offset + 8;
-            file.write_all(&(sparse_index.len() as u64).to_be_bytes())?;
-            for (key, offset) in &sparse_index {
+            file.write_all(&(index.len() as u64).to_be_bytes())?;
+            for (key, offset) in &index {
                 write_bytes(&mut file, key)?;
                 file.write_all(&offset.to_be_bytes())?;
                 bloom_offset += 12 + key.len() as u64;
@@ -263,12 +310,32 @@ impl Sstable {
             file.write_all(&index_offset.to_be_bytes())?;
             file.write_all(&bloom_offset.to_be_bytes())?;
             file.write_all(FOOTER_MAGIC)?;
-            file.flush()?;
-            file.get_ref().sync_all()?;
-            drop(file);
+            let file = file.into_inner().map_err(|error| error.into_error())?;
+            file.sync_all()?;
             fs::rename(&temporary_path, &final_path)?;
-            sync_directory(directory)?;
-            Self::open(&final_path)
+            if sync_rename {
+                sync_directory(directory)?;
+            }
+            // The writer already built and validated this index. Opening a
+            // table from disk still checks all records against the metadata.
+            Ok(Self {
+                id,
+                level,
+                max_sequence,
+                size_bytes: bloom_offset + bloom.len() as u64 + FOOTER_LEN,
+                entry_count: entry_count as u64,
+                last_key: (!last_key.is_empty()).then_some(last_key),
+                index,
+                bloom,
+                bloom_hashes: BLOOM_HASHES,
+                data_start: HEADER_LEN,
+                index_offset,
+                file: TableFile {
+                    file,
+                    #[cfg(not(unix))]
+                    cursor: Mutex::new(()),
+                },
+            })
         })();
 
         if result.is_err() {

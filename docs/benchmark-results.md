@@ -707,7 +707,9 @@ Build the probe against each revision with the same toolchain, then run it on fr
     cargo build --release --locked --example compaction-pressure
     KVRAFT_WAL_BACKEND=blocking target/release/examples/compaction-pressure target/pressure-sample
 
-| Saturated write workload | v0.1.2 ops/s | Separate workers ops/s | v0.1.2 write p99 | Separate workers write p99 |
+For an io_uring sample, build with `--features uring` and set `KVRAFT_WAL_BACKEND=io_uring` on Linux.
+
+| Saturated write workload | v0.1.2 ops/s | Initial worker split ops/s | v0.1.2 write p99 | Initial worker split write p99 |
 | --- | ---: | ---: | ---: | ---: |
 | macOS ARM64, blocking WAL | 288–536 | 289–418 | 138–254 ms | 225–349 ms |
 | Linux ARM64 guest, io_uring WAL | 845–1,565 | 1,009–1,818 | 64–145 ms | 68–79 ms |
@@ -719,3 +721,18 @@ For a targeted promotion sample, the probe seeds a 160 MiB Level 1 snapshot tabl
     KVRAFT_WAL_BACKEND=blocking target/release/examples/compaction-pressure target/promotion-sample promotion
 
 On the Mac, v0.1.2 published the flush after the promotion, in 533–632 ms. The candidate published the flush in 28–31 ms while the promotion was still running. Each run verified all 2,561 keys after reopening. These samples measure a flush during an existing promotion. The saturated workload above captures the effects of sharing one storage device under sustained pressure. [Raw samples](verification/compaction-pressure.json)
+
+#### macOS tail-latency follow-up
+
+A rerun reproduced the initial macOS branch's 260–266 ms write p99, compared with 204–213 ms on v0.1.2. Batching the compaction output directory syncs and moving input retirement outside the state lock together reduced p99 to 226–228 ms in a separate comparison against 260–270 ms on the initial branch. Reusing the index built during SSTable creation and removing the redundant sync of the drained WAL segment during rotation improved throughput. The first longer macOS comparison still showed a higher p99, so the final build also buffers several large records per SSTable write and skips directory syncs for retired files after durable publication. The compactor still syncs every output file and syncs their directory before publishing the manifest. The recovery tests exercise process exits and manifest failures with multiple promotion outputs.
+
+The initial macOS samples showed fast and slow periods on both builds. The sampled CPU temperature peaked at 47.5 °C during the short `ABBA BAAB` run, and macOS recorded no thermal or performance warning. The final macOS rerun increased `OPERATIONS_PER_WORKER` from 640 to 2,560 in both copies of the probe. Each sample ran 20,480 mutations and verified all 512 keys after reopening. The order was updated build, baseline, baseline, updated build. Median write p99 fell from 242 ms to 170 ms, and both updated-build samples had a lower p99 than both baseline samples. Median throughput rose from 352 to 548 ops/s.
+
+In the Linux ARM64 guest, the final io_uring comparison used four 5,120-mutation samples per build in `ABBA BAAB` order. Median write p99 fell from 77.9 ms to 15.5 ms and median throughput rose from 1,250 to 2,390 ops/s. Every updated-build sample had a lower p99 than every baseline sample. Linux p99.9 still varied, reaching 923 ms in one updated-build sample. Every sample used io_uring and verified all 512 keys after reopening.
+
+| Flush during active promotion | v0.1.2 flush publication | Updated branch flush publication |
+| --- | ---: | ---: |
+| macOS ARM64, blocking WAL | 547–1,019 ms | 23–25 ms |
+| Linux ARM64 guest, io_uring WAL | 476–972 ms | 9–11 ms |
+
+On the updated branch, the flush published before the promotion finished in all four trials. On v0.1.2, it published after the promotion. Each trial verified all 2,561 keys after reopening. [Follow-up samples and binary checksums](verification/compaction-pressure-followup.json)

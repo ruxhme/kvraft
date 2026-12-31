@@ -1383,7 +1383,9 @@ impl Store {
                     "WAL is unavailable after a write error: {error}"
                 )));
             }
-            wal.file.sync_all()?;
+            // The write barrier drains writers, and each WAL group completes
+            // its data sync before acknowledging. Only the new segment needs
+            // to be made durable before writers switch to it.
             let next_id = wal.next_id;
             let next_path = wal_path(&self.directory, next_id);
             let next_wal = OpenOptions::new()
@@ -1472,7 +1474,9 @@ impl Store {
         let outputs = merge_tables(&self.directory, selected, level, false, || {
             state.allocate_table_id()
         })?;
-        publish_compaction(state, &self.directory, selected, outputs, started)
+        publish_compaction(state, &self.directory, selected, outputs, started)?;
+        retire_compaction_inputs(&self.directory, selected);
+        Ok(())
     }
 }
 
@@ -1580,12 +1584,14 @@ fn merge_tables<'a>(
         outputs
             .paths
             .push(Sstable::path(directory, id, output_level));
-        outputs.tables.push(Arc::new(Sstable::create(
-            directory,
-            id,
-            output_level,
-            entries,
-        )?));
+        outputs
+            .tables
+            .push(Arc::new(Sstable::create_compaction_output(
+                directory,
+                id,
+                output_level,
+                entries,
+            )?));
         entries.clear();
         Ok(())
     };
@@ -1604,6 +1610,10 @@ fn merge_tables<'a>(
     })?;
     if !batch.is_empty() {
         write_batch(&mut batch)?;
+    }
+    if !outputs.paths.is_empty() {
+        // Make every output rename durable before the manifest can reference it.
+        sync_directory(directory)?;
     }
     Ok(outputs)
 }
@@ -1648,11 +1658,15 @@ fn publish_compaction(
         .saturating_add(elapsed_micros(started));
     metrics.compaction_input_bytes = metrics.compaction_input_bytes.saturating_add(input_bytes);
     metrics.compaction_output_bytes = metrics.compaction_output_bytes.saturating_add(output_bytes);
+    Ok(())
+}
+
+fn retire_compaction_inputs(directory: &Path, selected: &[Arc<Sstable>]) {
+    // Recovery follows the durable manifest and removes any retired files
+    // whose unlinks did not reach disk before a crash.
     for old in selected {
         let _ = fs::remove_file(Sstable::path(directory, old.id, old.level));
     }
-    let _ = sync_directory(directory);
-    Ok(())
 }
 
 fn elapsed_micros(started: Instant) -> u64 {
@@ -1858,18 +1872,15 @@ fn flush_snapshot(
             .saturating_add(elapsed_micros(started));
     }
 
+    // The durable checkpoint already excludes these WAL records from replay.
+    // Recovery can handle any old segments whose unlinks did not reach disk.
     let mut retained = Vec::new();
-    let mut removed_any = false;
     for path in &task.wal_paths {
         match fs::remove_file(path) {
-            Ok(()) => removed_any = true,
+            Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => retained.push(path.clone()),
         }
-    }
-    if removed_any && let Err(error) = sync_directory(directory) {
-        retained.clone_from(&task.wal_paths);
-        eprintln!("WAL segment cleanup will be retried after restart: {error}");
     }
     if !retained.is_empty() {
         let mut wal = wal.lock().unwrap_or_else(|p| p.into_inner());
@@ -2028,8 +2039,12 @@ fn execute_background_merge(
                 .allocate_table_id()
         },
     )?;
-    let mut current = state.write().unwrap_or_else(|p| p.into_inner());
-    publish_compaction(&mut current, directory, &plan.inputs, outputs, started)
+    {
+        let mut current = state.write().unwrap_or_else(|p| p.into_inner());
+        publish_compaction(&mut current, directory, &plan.inputs, outputs, started)?;
+    }
+    retire_compaction_inputs(directory, &plan.inputs);
+    Ok(())
 }
 
 fn read_manifest(directory: &Path) -> io::Result<(Vec<Sstable>, u64)> {
@@ -2606,11 +2621,11 @@ mod manifest_recovery_tests {
         if case == "promote" {
             // A level-2 deletion masks the older value in a level-3 table.
             // Seed real SSTables so recovery checks both sides of publication.
-            for (id, level, first_sequence, deleted, live) in [
-                (1, 3, 1, Some(b"obsolete".as_slice()), b"old"),
-                (2, 2, 3, None, b"new"),
+            for (id, level, first_sequence, deleted, live, wide_key) in [
+                (1, 3, 1, Some(b"obsolete".as_slice()), b"old", b"wide-a"),
+                (2, 2, 4, None, b"new", b"wide-b"),
             ] {
-                let entries: Vec<_> = [
+                let mut entries: Vec<_> = [
                     (b"deleted".as_slice(), deleted),
                     (b"live", Some(live.as_slice())),
                 ]
@@ -2627,6 +2642,15 @@ mod manifest_recovery_tests {
                     )
                 })
                 .collect();
+                // The two wide rows force publication of more than one output.
+                entries.push((
+                    wide_key.to_vec(),
+                    Record {
+                        sequence: first_sequence + 2,
+                        key: wide_key.to_vec(),
+                        value: Some(vec![wide_key[5]; COMPACTION_TARGET_BYTES / 2]),
+                    },
+                ));
                 Sstable::create(&directory, id, level, &entries)?;
             }
             let store = Store::open(&directory, StoreOptions::default())?;
@@ -2755,6 +2779,8 @@ mod manifest_recovery_tests {
             count_tables()?,
             if case == "flush" || point == "rename-error" {
                 2
+            } else if case == "promote" {
+                4
             } else {
                 3
             }
@@ -2769,7 +2795,17 @@ mod manifest_recovery_tests {
         );
         assert_eq!(count_tables()?, reopened.stats()?.sstable_count);
         assert!(!path.join("MANIFEST.tmp").exists());
-        assert_eq!(reopened.put(b"later", b"write")?, 5);
+        if case == "promote" {
+            for key in [b"wide-a", b"wide-b"] {
+                let value = reopened.get(key)?.expect("promoted row is missing");
+                assert_eq!(value.len(), COMPACTION_TARGET_BYTES / 2);
+                assert!(value.iter().all(|&byte| byte == key[5]));
+            }
+        }
+        assert_eq!(
+            reopened.put(b"later", b"write")?,
+            if case == "promote" { 7 } else { 5 }
+        );
         Ok(())
     }
 }
