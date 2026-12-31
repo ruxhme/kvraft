@@ -24,18 +24,85 @@ fn fill(value: &mut [u8], key: [u8; 2], version: usize) {
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
-    let usage = || io::Error::other("usage: compaction-pressure <new data directory> [promotion]");
+    let usage =
+        || io::Error::other("usage: compaction-pressure <new data directory> [promotion|sparse]");
     let path = args.next().ok_or_else(usage)?;
     let path = Path::new(&path);
     let mode = args.next();
-    if args.next().is_some() || mode.as_ref().is_some_and(|mode| mode != "promotion") {
+    if args.next().is_some()
+        || mode
+            .as_ref()
+            .is_some_and(|mode| mode != "promotion" && mode != "sparse")
+    {
         return Err(usage());
     }
     fs::create_dir(path)?;
-    if mode.is_some() {
-        return measure_flush_during_promotion(path);
+    match mode.as_deref() {
+        Some(mode) if mode == "promotion" => measure_flush_during_promotion(path),
+        Some(_) => measure_sparse_compaction(path),
+        None => measure_sustained_writes(path),
     }
-    measure_sustained_writes(path)
+}
+
+fn measure_sparse_compaction(path: &Path) -> io::Result<()> {
+    const MIDDLE_KEYS: u16 = 512;
+    const ROUNDS: usize = 16;
+    const EDGE_KEYS: [[u8; 2]; 2] = [0u16.to_be_bytes(), u16::MAX.to_be_bytes()];
+    let options = StoreOptions {
+        memtable_bytes: 2 * 1024 * 1024,
+        compact_after_tables: 4,
+    };
+    let store = Store::open(path, options)?;
+    let seed = (1..=MIDDLE_KEYS)
+        .map(|n| {
+            let key = n.to_be_bytes();
+            let mut value = vec![0; VALUE_BYTES];
+            fill(&mut value, key, 0);
+            (key.to_vec(), value)
+        })
+        .collect::<Vec<_>>();
+    store.replace_with_snapshot(&seed)?;
+    let mut value = vec![0; VALUE_BYTES];
+    let started = Instant::now();
+    for version in 1..=ROUNDS * 2 {
+        for key in EDGE_KEYS {
+            fill(&mut value, key, version);
+            store.put(&key, &value)?;
+            store.flush()?;
+        }
+    }
+    let elapsed = started.elapsed();
+    let stats = store.stats()?;
+    drop(store);
+
+    let reopened = Store::open(path, options)?;
+    for (key, expected) in &seed {
+        assert_eq!(reopened.get(key)?.as_deref(), Some(expected.as_slice()));
+    }
+    for key in EDGE_KEYS {
+        fill(&mut value, key, ROUNDS * 2);
+        assert_eq!(reopened.get(&key)?.as_deref(), Some(value.as_slice()));
+    }
+    let operations = ROUNDS * 2 * EDGE_KEYS.len();
+    println!(
+        concat!(
+            "sparse_writes={} verified_keys={} value_bytes={} wal_backend={} ",
+            "elapsed_ms={:.3} ops_per_s={:.2} flushes={} compactions={} ",
+            "compaction_ms={:.3} compaction_input_bytes={} compaction_output_bytes={}"
+        ),
+        operations,
+        usize::from(MIDDLE_KEYS) + EDGE_KEYS.len(),
+        VALUE_BYTES,
+        stats.wal_backend,
+        millis(elapsed),
+        operations as f64 / elapsed.as_secs_f64(),
+        stats.maintenance.flush_count,
+        stats.maintenance.compaction_count,
+        stats.maintenance.compaction_micros as f64 / 1000.0,
+        stats.maintenance.compaction_input_bytes,
+        stats.maintenance.compaction_output_bytes
+    );
+    Ok(())
 }
 
 fn measure_sustained_writes(path: &Path) -> io::Result<()> {
