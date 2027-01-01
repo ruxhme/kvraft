@@ -1114,6 +1114,12 @@ struct ReplicationProgress {
     acknowledged: BTreeMap<u64, (u64, u64)>, // peer -> (term, generation)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ReplicationResult {
+    NoAcknowledgement,
+    Acknowledged { continue_catch_up: bool },
+}
+
 impl ReplicationProgress {
     fn confirmed_since(&self, peer: u64, term: u64, generation: u64) -> bool {
         self.acknowledged
@@ -3614,6 +3620,7 @@ impl RaftNode {
 
     fn replicate_loop(&self, peer_id: u64, address: &str) {
         let mut seen = 0;
+        let mut continue_catch_up = false;
         loop {
             let generation = {
                 let progress = self
@@ -3624,11 +3631,14 @@ impl RaftNode {
                 let (progress, _) = self
                     .replication
                     .requested
-                    .wait_timeout_while(progress, HEARTBEAT_INTERVAL, |p| p.generation == seen)
+                    .wait_timeout_while(progress, HEARTBEAT_INTERVAL, |p| {
+                        !continue_catch_up && p.generation == seen
+                    })
                     .unwrap_or_else(|p| p.into_inner());
                 progress.generation
             };
             seen = generation;
+            continue_catch_up = false;
             if self
                 .fatal_error
                 .lock()
@@ -3644,27 +3654,31 @@ impl RaftNode {
                 }
                 core.current_term
             };
-            let acknowledged = self.replicate_peer(peer_id, address, term);
+            let result = self.replicate_peer(peer_id, address, term);
             let mut progress = self
                 .replication
                 .progress
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if acknowledged {
+            if let ReplicationResult::Acknowledged {
+                continue_catch_up: more_entries,
+            } = result
+            {
                 progress.acknowledged.insert(peer_id, (term, generation));
+                continue_catch_up = more_entries;
             }
             self.replication.changed.notify_all();
         }
     }
 
-    fn replicate_peer(&self, peer_id: u64, address: &str, rpc_term: u64) -> bool {
+    fn replicate_peer(&self, peer_id: u64, address: &str, rpc_term: u64) -> ReplicationResult {
         let (append_request, snapshot_base) = {
             let core = self
                 .core
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if core.role != Role::Leader || core.current_term != rpc_term {
-                return false;
+                return ReplicationResult::NoAcknowledgement;
             }
             let next = *core
                 .next_index
@@ -3700,7 +3714,7 @@ impl RaftNode {
                     end += 1;
                 }
                 if end == start && start < core.log.len() {
-                    return false;
+                    return ReplicationResult::NoAcknowledgement;
                 }
                 (
                     Some(Message::AppendEntries {
@@ -3732,7 +3746,7 @@ impl RaftNode {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if core.role != Role::Leader {
-            return false;
+            return ReplicationResult::NoAcknowledgement;
         }
         let (term, success, match_index, conflict_index) = match response {
             Ok(Message::InstallSnapshotResponse {
@@ -3746,7 +3760,7 @@ impl RaftNode {
                 match_index,
                 conflict_index,
             }) if !installing_snapshot => (term, success, match_index, conflict_index),
-            _ => return false,
+            _ => return ReplicationResult::NoAcknowledgement,
         };
         if term > core.current_term {
             core.role = Role::Follower;
@@ -3756,23 +3770,26 @@ impl RaftNode {
             }
             core.current_term = term;
             core.voted_for = None;
-            return false;
+            return ReplicationResult::NoAcknowledgement;
         }
         if term != core.current_term || term != rpc_term {
-            return false;
+            return ReplicationResult::NoAcknowledgement;
         }
         if let Some(activity) = &mut core.leader_activity {
             activity.last_reply.insert(peer_id, Instant::now());
         }
         if success {
-            let acknowledged = match_index.min(last_log_index(core.base_index, &core.log));
-            core.match_index.insert(peer_id, acknowledged);
+            let last_index = last_log_index(core.base_index, &core.log);
+            let acknowledged = match_index.min(last_index);
+            let previous_match = core.match_index.insert(peer_id, acknowledged).unwrap_or(0);
             core.next_index
                 .insert(peer_id, acknowledged.saturating_add(1));
             if core.membership.contains(peer_id) {
                 advance_commit(&mut core, self.id);
             }
-            true
+            ReplicationResult::Acknowledged {
+                continue_catch_up: acknowledged > previous_match && acknowledged < last_index,
+            }
         } else {
             let current = *core.next_index.get(&peer_id).unwrap_or(&1);
             core.next_index.insert(
@@ -3783,7 +3800,7 @@ impl RaftNode {
                     conflict_index.max(1).min(current.saturating_sub(1).max(1))
                 },
             );
-            false
+            ReplicationResult::NoAcknowledgement
         }
     }
 
@@ -5865,7 +5882,19 @@ mod applied_checkpoint_tests {
             1,
             vec![(b"replicated".to_vec(), replicated_value.clone())],
         )?;
-        leader_persistence.persist_snapshot(&snapshot, &[])?;
+        let mut suffix = vec![
+            LogEntry {
+                term: 2,
+                command: Command::Noop
+            };
+            MAX_APPEND_BATCH
+        ];
+        suffix.push(LogEntry {
+            term: 2,
+            command: Command::Put(b"from-suffix".to_vec(), b"committed".to_vec()),
+        });
+        let last_index = 64 + suffix.len() as u64;
+        leader_persistence.persist_snapshot(&snapshot, &suffix)?;
         let leader_store = Store::open(leader_directory.join("kv"), StoreOptions::default())?;
         let (leader_proposals, _leader_receiver) = mpsc::sync_channel(1);
         let mut leader_peers = BTreeMap::new();
@@ -5890,7 +5919,7 @@ mod applied_checkpoint_tests {
                 voted_for: None,
                 base_index: 64,
                 base_term: 1,
-                log: Vec::new(),
+                log: suffix,
                 role: Role::Leader,
                 leader_id: Some(1),
                 commit_index: 64,
@@ -6030,9 +6059,31 @@ mod applied_checkpoint_tests {
                 match_index: 64,
             }
         ));
-        assert!(leader.replicate_peer(2, &address, 2));
+        // The snapshot and first full batch both advance a follower that still needs entries.
+        for _ in 0..2 {
+            assert_eq!(
+                leader.replicate_peer(2, &address, 2),
+                ReplicationResult::Acknowledged {
+                    continue_catch_up: true
+                },
+            );
+        }
+        // The final batch and a subsequent heartbeat both return to the normal heartbeat cadence.
+        for _ in 0..2 {
+            assert_eq!(
+                leader.replicate_peer(2, &address, 2),
+                ReplicationResult::Acknowledged {
+                    continue_catch_up: false
+                },
+            );
+        }
+        follower.apply_committed()?;
         assert_eq!(follower.store.get(b"stale")?, None);
         assert_eq!(follower.store.get(b"replicated")?, Some(replicated_value));
+        assert_eq!(
+            follower.store.get(b"from-suffix")?,
+            Some(b"committed".to_vec())
+        );
         assert_eq!(
             follower
                 .core
@@ -6047,7 +6098,7 @@ mod applied_checkpoint_tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .next_index[&2],
-            65
+            last_index + 1
         );
 
         drop(leader);
