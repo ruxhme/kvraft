@@ -828,6 +828,27 @@ The 192 KiB fixture reduced median peak RSS by 65% on macOS and 48% in the Linux
 
 Separate 64 KiB mixed-workload runs killed the leader while requests were active and verified data after healing and after restarting every replica. These runs passed on macOS with the blocking WAL, on Linux with io_uring, and on macOS with a baseline leader and two updated followers. The mixed-version run elected an updated successor. [Raw benchmark samples and failover checks](verification/append-entries-receive.json)
 
+### Streamed leader AppendEntries
+
+The probe runs the production AppendEntries writer against a draining loopback socket. The small fixture sends 32 frames of 256 entries with 1 KiB values. The large fixture sends one frame of 256 entries with 192 KiB values, or 48 MiB before metadata. The timer starts before the first write and stops when the reader reports that it consumed the last timed frame. The process records peak RSS at that point, including the input batch and the reader's 64 KiB scratch buffer. It then repeats the transfers without timing to verify a SHA-256 digest of the wire bytes.
+
+    cargo build --release --all-features --locked --example append-entries-send
+    target/release/examples/append-entries-send small
+    target/release/examples/append-entries-send large
+
+The comparison uses baseline `39fea6f` and runs four samples per build in `ABBA BAAB` order. Linux repeats the sequence with the same release binaries after the live tests, for eight samples per build. Each sequence starts after one discarded warm-up per fixture and build. All measured binaries produced the same wire digest for each fixture.
+
+| Host and fixture | Baseline median peak RSS | Updated median peak RSS | Baseline median send and drain | Updated median send and drain |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, 1 KiB | 2.39 MiB | 2.23 MiB | 6.44 ms | 6.42 ms |
+| macOS ARM64, 192 KiB | 99.45 MiB | 49.91 MiB | 28.04 ms | 24.97 ms |
+| Linux ARM64 guest, 1 KiB | 2.38 MiB | 2.38 MiB | 1.33 ms | 1.39 ms |
+| Linux ARM64 guest, 192 KiB | 98.25 MiB | 50.49 MiB | 24.45 ms | 9.87 ms |
+
+The large fixture roughly halved peak RSS on both platforms. The first Linux small-fixture comparison measured medians of 1.27 ms for baseline and 2.10 ms for the update. The repeat measured 1.37 ms and 1.35 ms with identical executables.
+
+Three-node clusters on macOS with the blocking WAL and on Linux with io_uring passed the 64 KiB mixed workload through leader failure, healing, and full restart. A macOS mixed-version cluster verified replication from an updated leader to baseline followers. A baseline follower took over and the cluster recovered the acknowledged data after restart. [Raw benchmark samples and failover checks](verification/append-entries-send.json)
+
 ### Buffered Raft journal writes
 
 The journal probe measures production appends with one sync per group and atomic journal replacement with file and directory syncs. It compares the buffered writer with `aabbafe`, the merged baseline. The 64-byte fixture writes 16,384 entries in groups of 64. The 64 KiB fixture writes 512 entries in groups of 16. Each platform runs four samples per build in `ABBA BAAB` order from separate executables with the same probe source. Each sample reopens the appended and replaced journals and checks every entry, every file offset, and the journal checksum.
