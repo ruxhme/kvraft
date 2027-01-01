@@ -1,11 +1,12 @@
 use crate::raft::membership::{decode_configuration, encode_configuration};
 use crate::raft::{ClientSequence, Command, LogEntry, Mutation, Voters};
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, BufReader, IoSlice, Read, Write};
 use std::net::TcpStream;
 
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SCAN_ROWS: u32 = 1_000;
 const VALUE_RESPONSE_TAG: u8 = 0x82;
+const APPEND_ENTRIES_TAG: u8 = 0x12;
 const INSTALL_SNAPSHOT_TAG: u8 = 0x14;
 const SNAPSHOT_HEADER_BYTES: usize = 1 + 4 * 8 + 4;
 const LEADER_PROGRESS_BYTES: usize = 1024 * 1024;
@@ -299,7 +300,7 @@ impl RequestListener {
 }
 
 fn carries_leader_hint(tag: u8) -> bool {
-    matches!(tag, 0x12 | INSTALL_SNAPSHOT_TAG | 0x16..=0x18)
+    matches!(tag, APPEND_ENTRIES_TAG | INSTALL_SNAPSHOT_TAG | 0x16..=0x18)
 }
 
 pub(crate) fn read_frame_for_listener<F>(
@@ -335,6 +336,21 @@ where
         let leader_id = u64::from_be_bytes(header[9..17].try_into().unwrap());
         on_leader_hint(term, leader_id);
 
+        if header[0] == APPEND_ENTRIES_TAG {
+            let body_len = length - header.len();
+            // Limit socket reads before buffering so read-ahead cannot consume the next frame.
+            let body = LeaderBody {
+                reader: stream.take(body_len as u64),
+                until_progress: LEADER_PROGRESS_BYTES,
+                on_progress: || on_leader_hint(term, leader_id),
+            };
+            let reader = BufReader::with_capacity(body_len.min(64 * 1024), body);
+            let mut decoder = Decoder::new(reader, body_len);
+            let message = decode_append_entries(&mut decoder, term, leader_id)?;
+            decoder.finish()?;
+            return Ok(ReceivedFrame::Message(message));
+        }
+
         if header[0] == INSTALL_SNAPSHOT_TAG {
             let mut tail = [0; SNAPSHOT_HEADER_BYTES - 17];
             stream.read_exact(&mut tail)?;
@@ -368,6 +384,25 @@ where
         payload
     };
     decode_message(&payload).map(ReceivedFrame::Message)
+}
+
+struct LeaderBody<R, F> {
+    reader: io::Take<R>,
+    until_progress: usize,
+    on_progress: F,
+}
+
+impl<R: Read, F: FnMut()> Read for LeaderBody<R, F> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let length = output.len().min(self.until_progress);
+        let read = self.reader.read(&mut output[..length])?;
+        self.until_progress -= read;
+        if read > 0 && (self.until_progress == 0 || self.reader.limit() == 0) {
+            self.until_progress = LEADER_PROGRESS_BYTES;
+            (self.on_progress)();
+        }
+        Ok(read)
+    }
 }
 
 fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
@@ -514,7 +549,7 @@ fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
             entries,
             leader_commit,
         } => {
-            encoder.byte(0x12);
+            encoder.byte(APPEND_ENTRIES_TAG);
             encoder.u64(*term);
             encoder.u64(*leader_id);
             encoder.u64(*previous_index);
@@ -619,7 +654,7 @@ fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
 }
 
 fn decode_message(payload: &[u8]) -> io::Result<Message> {
-    let mut decoder = Decoder::new(payload);
+    let mut decoder = Decoder::new(payload, payload.len());
     let message = match decoder.byte()? {
         1 => Message::Client(ClientRequest::Ping),
         2 => Message::Client(ClientRequest::Put(decoder.bytes()?, decoder.bytes()?)),
@@ -708,36 +743,10 @@ fn decode_message(payload: &[u8]) -> io::Result<Message> {
             term: decoder.u64()?,
             accepted: decoder.bool()?,
         },
-        0x12 => {
+        APPEND_ENTRIES_TAG => {
             let term = decoder.u64()?;
             let leader_id = decoder.u64()?;
-            let previous_index = decoder.u64()?;
-            let previous_term = decoder.u64()?;
-            let leader_commit = decoder.u64()?;
-            let count = decoder.u32()? as usize;
-            if count > 1_000_000 {
-                return Err(invalid("AppendEntries contains too many records"));
-            }
-            if count > decoder.data.len().saturating_sub(decoder.position) / 9 {
-                return Err(invalid(
-                    "AppendEntries count exceeds the remaining message bytes",
-                ));
-            }
-            let mut entries = Vec::with_capacity(count);
-            for _ in 0..count {
-                entries.push(LogEntry {
-                    term: decoder.u64()?,
-                    command: decode_command(&mut decoder)?,
-                });
-            }
-            Message::AppendEntries {
-                term,
-                leader_id,
-                previous_index,
-                previous_term,
-                entries,
-                leader_commit,
-            }
+            decode_append_entries(&mut decoder, term, leader_id)?
         }
         0x13 => Message::AppendResponse {
             term: decoder.u64()?,
@@ -788,6 +797,40 @@ fn decode_message(payload: &[u8]) -> io::Result<Message> {
     Ok(message)
 }
 
+fn decode_append_entries(
+    decoder: &mut Decoder<impl Read>,
+    term: u64,
+    leader_id: u64,
+) -> io::Result<Message> {
+    let previous_index = decoder.u64()?;
+    let previous_term = decoder.u64()?;
+    let leader_commit = decoder.u64()?;
+    let count = decoder.u32()? as usize;
+    if count > 1_000_000 {
+        return Err(invalid("AppendEntries contains too many records"));
+    }
+    if count > decoder.remaining / 9 {
+        return Err(invalid(
+            "AppendEntries count exceeds the remaining message bytes",
+        ));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        entries.push(LogEntry {
+            term: decoder.u64()?,
+            command: decode_command(decoder)?,
+        });
+    }
+    Ok(Message::AppendEntries {
+        term,
+        leader_id,
+        previous_index,
+        previous_term,
+        entries,
+        leader_commit,
+    })
+}
+
 fn encode_command(encoder: &mut Encoder, command: &Command) -> io::Result<()> {
     match command {
         Command::Noop => encoder.byte(0),
@@ -809,7 +852,7 @@ fn encode_command(encoder: &mut Encoder, command: &Command) -> io::Result<()> {
     Ok(())
 }
 
-fn decode_command(decoder: &mut Decoder<'_>) -> io::Result<Command> {
+fn decode_command(decoder: &mut Decoder<impl Read>) -> io::Result<Command> {
     match decoder.byte()? {
         0 => Ok(Command::Noop),
         1 => Ok(Command::Put(decoder.bytes()?, decoder.bytes()?)),
@@ -849,11 +892,11 @@ fn encode_sequenced(
 }
 
 fn decode_sequenced(
-    decoder: &mut Decoder<'_>,
+    decoder: &mut Decoder<impl Read>,
     put: bool,
 ) -> io::Result<(ClientSequence, Mutation)> {
     let request = ClientSequence {
-        client_id: u128::from_be_bytes(decoder.take(16)?.try_into().unwrap()),
+        client_id: u128::from_be_bytes(decoder.array()?),
         sequence: decoder.u64()?,
     };
     let key = decoder.bytes()?;
@@ -892,29 +935,30 @@ impl Encoder {
     }
 }
 
-struct Decoder<'a> {
-    data: &'a [u8],
-    position: usize,
+struct Decoder<R> {
+    reader: R,
+    remaining: usize,
 }
 
-impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
+impl<R: Read> Decoder<R> {
+    fn new(reader: R, remaining: usize) -> Self {
+        Self { reader, remaining }
     }
-    fn take(&mut self, count: usize) -> io::Result<&'a [u8]> {
-        let end = self
-            .position
-            .checked_add(count)
-            .ok_or_else(|| invalid("wire offset overflow"))?;
-        if end > self.data.len() {
-            return Err(invalid("truncated wire message"));
-        }
-        let result = &self.data[self.position..end];
-        self.position = end;
-        Ok(result)
+    fn consume(&mut self, count: usize) -> io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or_else(|| invalid("truncated wire message"))?;
+        Ok(())
+    }
+    fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.consume(N)?;
+        let mut bytes = [0; N];
+        self.reader.read_exact(&mut bytes)?;
+        Ok(bytes)
     }
     fn byte(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
+        Ok(self.array::<1>()?[0])
     }
     fn bool(&mut self) -> io::Result<bool> {
         match self.byte()? {
@@ -924,23 +968,26 @@ impl<'a> Decoder<'a> {
         }
     }
     fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_be_bytes(self.array()?))
     }
     fn u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_be_bytes(self.array()?))
     }
     fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let length = self.u32()? as usize;
         if length > MAX_FRAME_BYTES {
             return Err(invalid("wire field is too large"));
         }
-        Ok(self.take(length)?.to_vec())
+        self.consume(length)?;
+        let mut bytes = vec![0; length];
+        self.reader.read_exact(&mut bytes)?;
+        Ok(bytes)
     }
     fn string(&mut self) -> io::Result<String> {
         String::from_utf8(self.bytes()?).map_err(|_| invalid("wire string is not UTF-8"))
     }
     fn finish(&self) -> io::Result<()> {
-        if self.position == self.data.len() {
+        if self.remaining == 0 {
             Ok(())
         } else {
             Err(invalid("wire message has trailing bytes"))
@@ -1178,15 +1225,28 @@ mod message_tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let mut writer = TcpStream::connect(listener.local_addr()?)?;
         let (mut reader, _) = listener.accept()?;
+        reader.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
         let request = Message::AppendEntries {
             term: 5,
             leader_id: 2,
             previous_index: 11,
             previous_term: 4,
-            entries: vec![LogEntry {
-                term: 5,
-                command: Command::Noop,
-            }],
+            entries: vec![
+                LogEntry {
+                    term: 5,
+                    command: Command::Put(b"large".to_vec(), vec![7; LEADER_PROGRESS_BYTES + 4096]),
+                },
+                LogEntry {
+                    term: 5,
+                    command: Command::Sequenced(
+                        ClientSequence {
+                            client_id: 2,
+                            sequence: 17,
+                        },
+                        Mutation::Delete(b"old".to_vec()),
+                    ),
+                },
+            ],
             leader_commit: 11,
         };
         let payload = encode_message(&request)?;
@@ -1194,10 +1254,11 @@ mod message_tests {
         writer.write_all(&payload[..17])?;
 
         let (hint_sender, hint_receiver) = mpsc::channel();
-        let reader_thread = thread::spawn(move || {
-            read_frame_with_leader_hint(&mut reader, |term, leader_id| {
+        let reader_thread = thread::spawn(move || -> io::Result<_> {
+            let append = read_frame_with_leader_hint(&mut reader, |term, leader_id| {
                 let _ = hint_sender.send((term, leader_id));
-            })
+            })?;
+            Ok((append, read_frame(&mut reader)?))
         });
         assert_eq!(
             hint_receiver
@@ -1205,11 +1266,58 @@ mod message_tests {
                 .expect("leader hint was not delivered before the full frame"),
             (5, 2)
         );
-        writer.write_all(&payload[17..])?;
+        let progress_offset = 17 + LEADER_PROGRESS_BYTES;
+        writer.write_all(&payload[17..progress_offset])?;
+        assert_eq!(
+            hint_receiver
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("leader hint was not refreshed during the frame"),
+            (5, 2)
+        );
+        writer.write_all(&payload[progress_offset..])?;
+        let next = Message::Client(ClientRequest::Ping);
+        write_frame(&mut writer, &next)?;
         assert_eq!(
             reader_thread.join().expect("frame reader panicked")?,
-            request
+            (request, next)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn append_entries_validates_its_frame_boundary() -> io::Result<()> {
+        let heartbeat = Message::AppendEntries {
+            term: 2,
+            leader_id: 1,
+            previous_index: 0,
+            previous_term: 0,
+            entries: vec![],
+            leader_commit: 0,
+        };
+        let base = encode_message(&heartbeat)?;
+        let next = Message::Client(ClientRequest::Ping);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut writer = TcpStream::connect(listener.local_addr()?)?;
+        let (mut reader, _) = listener.accept()?;
+        reader.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        let mut impossible_count = base.clone();
+        impossible_count[41..45].copy_from_slice(&1u32.to_be_bytes());
+        let mut incomplete_field = impossible_count.clone();
+        incomplete_field.extend_from_slice(&2u64.to_be_bytes());
+        incomplete_field.push(2); // Delete
+        incomplete_field.extend_from_slice(&1024u32.to_be_bytes());
+        let mut trailing = base;
+        trailing.push(0);
+        for payload in [impossible_count, incomplete_field, trailing] {
+            writer.write_all(&frame_length(payload.len())?)?;
+            writer.write_all(&payload)?;
+            write_frame(&mut writer, &next)?;
+            assert_eq!(
+                read_frame(&mut reader).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(read_frame(&mut reader)?, next);
+        }
         Ok(())
     }
 }

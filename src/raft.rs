@@ -1872,7 +1872,7 @@ impl RaftNode {
                         leader_id,
                         previous_index,
                         previous_term,
-                        &entries,
+                        entries,
                         leader_commit,
                     )
                     .unwrap_or_else(|error| {
@@ -2146,7 +2146,7 @@ impl RaftNode {
         leader_id: u64,
         previous_index: u64,
         previous_term: u64,
-        entries: &[LogEntry],
+        entries: Vec<LogEntry>,
         leader_commit: u64,
     ) -> io::Result<(u64, bool, u64, u64)> {
         if leader_id == self.id || !self.peers.contains_key(&leader_id) {
@@ -2156,7 +2156,7 @@ impl RaftNode {
             ));
         }
         let mut previous_entry_term = previous_term;
-        for entry in entries {
+        for entry in &entries {
             validate_command(&entry.command)?;
             if entry.term == 0 || entry.term < previous_entry_term || entry.term > term {
                 return Err(io::Error::new(
@@ -2190,7 +2190,7 @@ impl RaftNode {
             validate_membership_suffix(
                 core.membership_at(previous_index),
                 previous_index,
-                entries,
+                &entries,
                 |id| self.knows(id),
             )?;
         }
@@ -2268,7 +2268,8 @@ impl RaftNode {
         let mut original_suffix: Option<(usize, Vec<LogEntry>)> = None;
         let mut rewrite_from = None;
         let mut changed = false;
-        for (offset, incoming) in entries.iter().enumerate() {
+        let matched = previous_index + entries.len() as u64;
+        for (offset, incoming) in entries.into_iter().enumerate() {
             let index = previous_index + offset as u64 + 1;
             let local_last = last_log_index(core.base_index, &core.log);
             if index <= local_last {
@@ -2277,11 +2278,11 @@ impl RaftNode {
                     let suffix = core.log.split_off(local_offset);
                     original_suffix = Some((local_offset, suffix));
                     rewrite_from = Some(local_offset);
-                    core.log.push(incoming.clone());
+                    core.log.push(incoming);
                     changed = true;
                 }
             } else {
-                core.log.push(incoming.clone());
+                core.log.push(incoming);
                 changed = true;
             }
         }
@@ -2301,7 +2302,6 @@ impl RaftNode {
             core.leader_id = None;
             return Err(error);
         }
-        let matched = previous_index + entries.len() as u64;
         if changed && (contains_configuration || rewrite_from.is_some()) {
             core.refresh_membership();
         }
