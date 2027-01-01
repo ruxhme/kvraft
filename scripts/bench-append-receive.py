@@ -67,6 +67,12 @@ def run_follower(binary, backend, directory, work):
         with socket.create_connection(address, timeout=10) as connection:
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             result = work(connection)
+        if sys.platform == "linux":
+            # Read the high-water mark of the follower after exec. Linux wait4
+            # can include the Python parent's RSS from fork before exec.
+            status_lines = Path(f"/proc/{process.pid}/status").read_text().splitlines()
+            peak_rss_kib = int(next(line for line in status_lines
+                                    if line.startswith("VmHWM:")).split()[1])
     except Exception:
         print(log_path.read_text(), file=sys.stderr)
         raise
@@ -75,7 +81,9 @@ def run_follower(binary, backend, directory, work):
             os.kill(process.pid, signal.SIGKILL)
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)
-    return result, usage.ru_maxrss
+    if sys.platform == "darwin":
+        peak_rss_kib = usage.ru_maxrss // 1024
+    return result, peak_rss_kib
 
 
 def probe(binary, backend, directory, value_bytes):
@@ -102,7 +110,7 @@ def probe(binary, backend, directory, value_bytes):
         "value_bytes": value_bytes,
         "wire_bytes": len(batch),
         "ack_ms": round(elapsed_ns / 1_000_000, 3),
-        "peak_rss_kib": max_rss // 1024 if sys.platform == "darwin" else max_rss,
+        "peak_rss_kib": max_rss,
         "journal_bytes": journal.stat().st_size,
         "journal_sha256": digest,
         "verified_restart": True,

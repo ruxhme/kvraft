@@ -808,6 +808,26 @@ Use `large` for the second fixture and a fresh seed directory. For Linux io_urin
 
 The table reports median `Store::open` time, including record validation, MemTable rebuild, and worker startup. Each run then verifies every key and the final sequence number. The fixtures were byte-identical on macOS and Linux. [Raw samples, fixture checksums and binary checksums](verification/wal-recovery.json)
 
+### Streamed follower AppendEntries
+
+The probe sends one production-format batch of 256 puts to a fresh follower over its dedicated loopback peer socket. The two fixtures use 1 KiB and 192 KiB values. The large payload is 48 MiB before frame metadata. A heartbeat warms the connection before timing. The measured interval starts when the client sends the batch and ends when the follower returns a successful durable acknowledgement. The batch leaves the commit index at zero to measure replication without applying the puts to the state machine. Each run kills and restarts the follower, checks that it acknowledges a heartbeat at the recovered index, and hashes the journal.
+
+    cargo build --release --all-features --locked
+    python3 scripts/bench-append-receive.py target/release/kvraft --wal blocking
+
+Use `--wal io_uring` on Linux to select the local storage WAL backend. Both backends use the same Raft journal path. Each platform compares four samples per build in `ABBA BAAB` order against baseline `9589bc7`. The Linux guest uses one discarded warm-up per build. Peak RSS is the follower process high-water mark from `wait4` on macOS and `VmHWM` after exec on Linux.
+
+| Platform and value size | Baseline median peak RSS | Streamed median peak RSS | Baseline median durable ack | Streamed median durable ack |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, 1 KiB | 5.23 MiB | 4.75 MiB | 3.50 ms | 2.63 ms |
+| macOS ARM64, 192 KiB | 149.09 MiB | 52.88 MiB | 66.61 ms | 57.11 ms |
+| Linux ARM64 guest, 1 KiB | 5.29 MiB | 5.05 MiB | 1.44 ms | 1.18 ms |
+| Linux ARM64 guest, 192 KiB | 102.55 MiB | 53.74 MiB | 119.02 ms | 62.89 ms |
+
+The 192 KiB fixture reduced median peak RSS by 65% on macOS and 48% in the Linux guest. Large-batch acknowledgement times in the guest varied from 88 to 138 ms on the baseline and 58 to 109 ms with streaming. Every sample recovered the expected last index and produced the same journal bytes for its fixture.
+
+Separate 64 KiB mixed-workload runs killed the leader while requests were active and verified data after healing and after restarting every replica. These runs passed on macOS with the blocking WAL, on Linux with io_uring, and on macOS with a baseline leader and two updated followers. The mixed-version run elected an updated successor. [Raw benchmark samples and failover checks](verification/append-entries-receive.json)
+
 ### Buffered Raft journal writes
 
 The journal probe measures production appends with one sync per group and atomic journal replacement with file and directory syncs. It compares the buffered writer with `aabbafe`, the merged baseline. The 64-byte fixture writes 16,384 entries in groups of 64. The 64 KiB fixture writes 512 entries in groups of 16. Each platform runs four samples per build in `ABBA BAAB` order from separate executables with the same probe source. Each sample reopens the appended and replaced journals and checks every entry, every file offset, and the journal checksum.
