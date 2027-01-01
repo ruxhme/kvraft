@@ -1,7 +1,7 @@
 use p3_kvraft::protocol::{Message, write_frame};
 use p3_kvraft::raft::{Command, LogEntry};
 use sha2::{Digest, Sha256};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ fn main() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut sender = TcpStream::connect(listener.local_addr()?)?;
     sender.set_nodelay(true)?;
+    sender.set_read_timeout(Some(Duration::from_secs(10)))?;
     sender.set_write_timeout(Some(Duration::from_secs(10)))?;
     let (receiver, _) = listener.accept()?;
     receiver.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -47,13 +48,19 @@ fn main() -> io::Result<()> {
     for _ in 0..frames {
         write_frame(&mut sender, &request)?;
     }
+    let mut drained = [0u8; 1];
+    sender.read_exact(&mut drained)?;
     let elapsed = started.elapsed();
+    let peak_rss_kib = peak_rss_kib()?;
+    // Verify a second pass so hashing can't pace the socket during the timed pass.
+    for _ in 0..frames {
+        write_frame(&mut sender, &request)?;
+    }
     sender.shutdown(Shutdown::Write)?;
     let digest = receiver
         .join()
         .map_err(|_| io::Error::other("benchmark receiver panicked"))??;
     let wire_bytes = frames * (payload_len + 4);
-    let peak_rss_kib = peak_rss_kib()?;
     let write_ms = elapsed.as_secs_f64() * 1000.0;
     println!(
         "{{\"fixture\":\"{fixture}\",\"entries_per_frame\":{ENTRIES},\"value_bytes\":{value_bytes},\"frames\":{frames},\"wire_bytes\":{wire_bytes},\"wire_sha256\":\"{digest}\",\"write_ms\":{write_ms:.3},\"peak_rss_kib\":{peak_rss_kib}}}"
@@ -62,7 +69,24 @@ fn main() -> io::Result<()> {
 }
 
 fn receive(mut stream: TcpStream, frames: usize, payload_len: usize) -> io::Result<String> {
+    read_frames(&mut stream, frames, payload_len, |_| {})?;
+    stream.write_all(&[1])?;
     let mut digest = Sha256::new();
+    read_frames(&mut stream, frames, payload_len, |bytes| {
+        digest.update(bytes)
+    })?;
+    if stream.read(&mut [0])? != 0 {
+        return Err(io::Error::other("unexpected bytes after the final frame"));
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn read_frames(
+    stream: &mut TcpStream,
+    frames: usize,
+    payload_len: usize,
+    mut on_bytes: impl FnMut(&[u8]),
+) -> io::Result<()> {
     let mut buffer = [0u8; 64 * 1024];
     for _ in 0..frames {
         let mut length = [0u8; 4];
@@ -70,19 +94,16 @@ fn receive(mut stream: TcpStream, frames: usize, payload_len: usize) -> io::Resu
         if u32::from_be_bytes(length) as usize != payload_len {
             return Err(io::Error::other("unexpected benchmark frame length"));
         }
-        digest.update(length);
+        on_bytes(&length);
         let mut remaining = payload_len;
         while remaining != 0 {
             let count = remaining.min(buffer.len());
             stream.read_exact(&mut buffer[..count])?;
-            digest.update(&buffer[..count]);
+            on_bytes(&buffer[..count]);
             remaining -= count;
         }
     }
-    if stream.read(&mut buffer[..1])? != 0 {
-        return Err(io::Error::other("unexpected bytes after the final frame"));
-    }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
