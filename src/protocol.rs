@@ -9,6 +9,7 @@ const VALUE_RESPONSE_TAG: u8 = 0x82;
 const APPEND_ENTRIES_TAG: u8 = 0x12;
 pub(crate) const APPEND_ENTRIES_HEADER_BYTES: usize = 1 + 5 * 8 + 4;
 const APPEND_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_COALESCED_APPEND_BYTES: usize = 512 * 1024;
 const INSTALL_SNAPSHOT_TAG: u8 = 0x14;
 const SNAPSHOT_HEADER_BYTES: usize = 1 + 4 * 8 + 4;
 const LEADER_PROGRESS_BYTES: usize = 1024 * 1024;
@@ -239,7 +240,15 @@ fn write_append_frame(
             })?;
     }
     let length = frame_length(payload_len)?;
-    let mut writer = BufWriter::with_capacity((4 + payload_len).min(APPEND_BUFFER_BYTES), writer);
+    if payload_len <= MAX_COALESCED_APPEND_BYTES {
+        // Coalesce small frames to limit socket writes.
+        let mut payload = Vec::with_capacity(payload_len);
+        write_append_payload(&mut payload, fields, entries)?;
+        writer.write_all(&length)?;
+        writer.write_all(&payload)?;
+        return writer.flush();
+    }
+    let mut writer = BufWriter::with_capacity(APPEND_BUFFER_BYTES, writer);
     let result = writer
         .write_all(&length)
         .and_then(|()| write_append_payload(&mut writer, fields, entries))
@@ -1408,7 +1417,7 @@ mod message_tests {
         };
         let entries: Vec<_> = [
             Command::Noop,
-            Command::Put(b"large".to_vec(), vec![9; APPEND_BUFFER_BYTES + 1]),
+            Command::Put(b"large".to_vec(), vec![9; MAX_COALESCED_APPEND_BYTES + 1]),
             Command::Delete(b"old".to_vec()),
             Command::Sequenced(request, Mutation::Put(b"new".to_vec(), b"value".to_vec())),
             Command::Sequenced(request, Mutation::Delete(b"stale".to_vec())),
@@ -1463,7 +1472,11 @@ mod message_tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(writer.0, 0);
 
-        let error = write_append_frame(&mut writer, [1, 2, 0, 0, 0], &[]).unwrap_err();
+        let streamed = [LogEntry {
+            term: 1,
+            command: Command::Put(b"k".to_vec(), vec![0; MAX_COALESCED_APPEND_BYTES + 1]),
+        }];
+        let error = write_append_frame(&mut writer, [1, 2, 0, 0, 0], &streamed).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(writer.0, 1);
     }
