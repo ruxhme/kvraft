@@ -1,0 +1,322 @@
+{
+  "baseline_commit": "9589bc7e51b661142f8f2214db30972ad67559a4",
+  "candidate_commit": "8672261641cba1d70daaa5df2f454b5f9255f4a8",
+  "fixture_cache": "warm",
+  "timed_scope": "read_log",
+  "sample_order": [
+    "baseline",
+    "candidate",
+    "candidate",
+    "baseline",
+    "candidate",
+    "baseline",
+    "baseline",
+    "candidate"
+  ],
+  "macos": {
+    "environment": "Apple M2, macOS 27.3 (26C62), Rust 1.96.0",
+    "probe_binary_sha256": {
+      "baseline": "6f4fb8c385ecb81031605984bbfbb4b40126177f17e25bd1dc3fd294b0c03e56",
+      "candidate": "b65b282901871017bc13ca1cdcc0436812a4fbd661e892e0506887c1c5045659"
+    },
+    "samples": [
+      {
+        "sample": 1,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 116.9
+      },
+      {
+        "sample": 1,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 19.984
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 4.186
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 18.635
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 3.951
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 18.427
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 98.484
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 20.096
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 4.17
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 18.198
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 95.673
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 19.689
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 95.88
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 19.82
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 3.896
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 18.433
+      }
+    ]
+  },
+  "linux": {
+    "environment": "Ubuntu 24.04 ARM64 guest on the same Apple M2, Linux 6.8.0-155-generic, Rust 1.88.0",
+    "probe_binary_sha256": {
+      "baseline": "942ce0ac8b514e3cad7719e21191e40c8b218c887a3810137e8b99704440398e",
+      "candidate": "37799aaa493d6b5eae1266078d6adcacb1073fe907277ec075f2b783bccb807b"
+    },
+    "samples": [
+      {
+        "sample": 1,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 65.072
+      },
+      {
+        "sample": 1,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 29.684
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 6.013
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 29.015
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 6.014
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 26.464
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 64.763
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 26.349
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 5.892
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 26.627
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 64.025
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 25.498
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 64.619
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 26.48
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "value_bytes": 64,
+        "entries": 65536,
+        "journal_bytes": 6217756,
+        "journal_crc": "10e1fea2",
+        "recovery_ms": 5.682
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "value_bytes": 65536,
+        "entries": 1024,
+        "journal_bytes": 65045404,
+        "journal_crc": "85d199c9",
+        "recovery_ms": 26.841
+      }
+    ]
+  }
+}

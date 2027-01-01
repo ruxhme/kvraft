@@ -851,3 +851,16 @@ Each fixture had the same journal length and checksum on both builds and platfor
 | Linux ARM64 VM, io_uring WAL | 7,717 | 8,029 | 3.74 ms | 3.49 ms |
 
 The Raft journal uses the same buffered file writer with either local storage WAL backend. The raw samples include the earlier macOS run that buffered entries before the encoder was changed to emit each frame contiguously. [Raw samples and binary checksums](verification/raft-journal-writes.json)
+
+### Buffered Raft journal recovery
+
+The probe compares the buffered reader with the merged baseline `9589bc7`. It warms the file cache before timing `read_log`, which opens the journal, validates frames, decodes entries, and rebuilds offsets. Each build uses the same probe source and the production writer to generate its fixtures. Both fixtures use a nonzero snapshot base and two entry terms, with one delete for every 31 puts. The small fixture contains 65,536 entries with 64-byte put values and the large fixture contains 1,024 entries with 64 KiB put values. Each sample checks every decoded entry, the base index and term, every offset, and the journal length and checksum.
+
+    cargo test --release --all-features --locked --lib raft::applied_checkpoint_tests::journal_recovery_probe -- --exact --ignored --nocapture
+
+| Warm-cache environment | Small baseline | Small buffered | Large baseline | Large buffered |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64 | 97.18 ms | 4.06 ms | 19.90 ms | 18.43 ms |
+| Linux ARM64 guest | 64.69 ms | 5.95 ms | 26.41 ms | 26.73 ms |
+
+Each column reports the median of four samples per build on each platform in `ABBA BAAB` order. The Linux guest ran on the same Apple M2 as the native macOS run. The small journal recovered in about one twenty-fourth of the baseline time on macOS and one eleventh on Linux. The large-journal medians were within 1.5 ms of baseline. These are warm-cache journal recovery timings. The probe excludes snapshot loading, log application, and leader election. [Raw samples, fixture checksums, and executable digests](verification/raft-journal-recovery.json)
