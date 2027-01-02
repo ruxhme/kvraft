@@ -790,6 +790,22 @@ Each dense comparison used two samples per build. The short comparison ran 5,120
 
 The sparse probe measured identical compaction bytes for both builds. Median write-plus-flush throughput moved from 36.3 to 35.7 ops/s on macOS and from 326.8 to 270.6 ops/s in the Linux guest. In every promotion trial, the flush published before the promotion finished, and all 2,561 keys were verified after reopening. [Raw samples and binary checksums](verification/compaction-tombstones.json)
 
+### Follower commit-to-application latency
+
+The loopback probe appends one uncommitted 1 KiB put at a time to a fresh follower and waits for its journal acknowledgement. It then sends an empty AppendEntries with an advanced commit index, and polls follower status until that entry is applied. A varying 0–9 ms delay before the commit samples different phases of the idle polling interval. The timed interval includes the commit RPC, durable local WAL application, and observation through the status socket. The harness requests a 250 µs delay between status polls. After 64 writes, it restarts the follower and verifies the durable applied checkpoint.
+
+    cargo build --release --all-features --locked
+    python3 scripts/bench-append-receive.py target/release/kvraft --commit-wake
+
+The comparison uses baseline `7f863ca` and four samples per build in `ABBA BAAB` order. Each sample contains 64 commit-to-application measurements. macOS uses the blocking WAL and the Linux ARM64 guest uses io_uring.
+
+| Platform | Median, baseline | Median, updated | p95, baseline | p95, updated |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64 | 9.77 ms | 3.92 ms | 15.75 ms | 4.94 ms |
+| Linux ARM64 guest | 7.43 ms | 1.68 ms | 12.28 ms | 2.61 ms |
+
+The table reports the median of the four per-sample statistics for each build. Both builds applied all 64 entries on every run and recovered applied index 64 after restart. The fixture measures an idle follower receiving commit notices one at a time. [Raw benchmark samples and binary digests](verification/raft-apply-wake.json)
+
 ### Raft conflict hints
 
 The probe fills a fresh follower journal with 17 entries in term 1 and a suffix of 256 or 524,288 entries in term 2. It sends 128 empty AppendEntries requests over a persistent loopback peer connection. Each request supplies the last index with the wrong term and must return conflict index 18. The measured interval is the request and reply. Seeding and restart checks run outside the timer. After restart, a heartbeat with the correct term confirms the tail and the conflicting heartbeat must return the same hint.
