@@ -1,7 +1,8 @@
 use crate::directory_lock::DirectoryLock;
 use crate::protocol::{
-    ClientRequest, ClientResult, MAX_FRAME_BYTES, Message, ReceivedFrame, RequestListener,
-    SnapshotFrame, read_frame, read_frame_for_listener, write_frame, write_snapshot_frame,
+    APPEND_ENTRIES_HEADER_BYTES, ClientRequest, ClientResult, MAX_FRAME_BYTES, Message,
+    ReceivedFrame, RequestListener, SnapshotFrame, read_frame, read_frame_for_listener,
+    write_frame, write_snapshot_frame,
 };
 use crate::storage::codec::{Crc32, MAX_RECORD_BYTES, crc32, invalid};
 use crate::storage::{Store, StoreOptions};
@@ -3682,7 +3683,7 @@ impl RaftNode {
                         .unwrap_or(0);
                 let start = (previous_index - core.base_index) as usize;
                 let mut end = start;
-                let mut payload_len = 45usize; // tag, five u64 fields, and entry count
+                let mut payload_len = APPEND_ENTRIES_HEADER_BYTES;
                 while end < core.log.len() && end - start < MAX_APPEND_BATCH {
                     let Ok(command_len) = command_encoded_len(&core.log[end].command) else {
                         break;
@@ -4856,7 +4857,7 @@ fn encode_command(output: &mut Vec<u8>, command: &Command) -> io::Result<()> {
     Ok(())
 }
 
-fn command_encoded_len(command: &Command) -> io::Result<usize> {
+pub(crate) fn command_encoded_len(command: &Command) -> io::Result<usize> {
     let length = match command {
         Command::Noop => return Ok(1),
         Command::Put(key, value) => 9usize

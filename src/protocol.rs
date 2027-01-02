@@ -1,12 +1,15 @@
 use crate::raft::membership::{decode_configuration, encode_configuration};
-use crate::raft::{ClientSequence, Command, LogEntry, Mutation, Voters};
-use std::io::{self, BufReader, IoSlice, Read, Write};
+use crate::raft::{ClientSequence, Command, LogEntry, Mutation, Voters, command_encoded_len};
+use std::io::{self, BufReader, BufWriter, IoSlice, Read, Write};
 use std::net::TcpStream;
 
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SCAN_ROWS: u32 = 1_000;
 const VALUE_RESPONSE_TAG: u8 = 0x82;
 const APPEND_ENTRIES_TAG: u8 = 0x12;
+pub(crate) const APPEND_ENTRIES_HEADER_BYTES: usize = 1 + 5 * 8 + 4;
+const APPEND_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_COALESCED_APPEND_BYTES: usize = 512 * 1024;
 const INSTALL_SNAPSHOT_TAG: u8 = 0x14;
 const SNAPSHOT_HEADER_BYTES: usize = 1 + 4 * 8 + 4;
 const LEADER_PROGRESS_BYTES: usize = 1024 * 1024;
@@ -176,6 +179,26 @@ pub fn write_frame(stream: &mut TcpStream, message: &Message) -> io::Result<()> 
         Message::ClientResult(ClientResult::Value(Some(value))) => {
             write_value_frame(stream, value)?
         }
+        Message::AppendEntries {
+            term,
+            leader_id,
+            previous_index,
+            previous_term,
+            entries,
+            leader_commit,
+        } => {
+            return write_append_frame(
+                stream,
+                [
+                    *term,
+                    *leader_id,
+                    *previous_index,
+                    *previous_term,
+                    *leader_commit,
+                ],
+                entries,
+            );
+        }
         Message::InstallSnapshot {
             term,
             leader_id,
@@ -199,6 +222,59 @@ pub fn write_frame(stream: &mut TcpStream, message: &Message) -> io::Result<()> 
         }
     }
     stream.flush()
+}
+
+fn write_append_frame(
+    writer: &mut impl Write,
+    fields: [u64; 5],
+    entries: &[LogEntry],
+) -> io::Result<()> {
+    let mut payload_len = APPEND_ENTRIES_HEADER_BYTES;
+    for entry in entries {
+        let command_len = command_encoded_len(&entry.command)?;
+        payload_len = payload_len
+            .checked_add(8)
+            .and_then(|length| length.checked_add(command_len))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "AppendEntries is too large")
+            })?;
+    }
+    let length = frame_length(payload_len)?;
+    if payload_len <= MAX_COALESCED_APPEND_BYTES {
+        // Coalesce small frames to limit socket writes.
+        let mut payload = Vec::with_capacity(payload_len);
+        write_append_payload(&mut payload, fields, entries)?;
+        writer.write_all(&length)?;
+        writer.write_all(&payload)?;
+        return writer.flush();
+    }
+    let mut writer = BufWriter::with_capacity(APPEND_BUFFER_BYTES, writer);
+    let result = writer
+        .write_all(&length)
+        .and_then(|()| write_append_payload(&mut writer, fields, entries))
+        .and_then(|()| writer.flush());
+    // Discard pending bytes on error before the peer RPC replaces the socket.
+    let _ = writer.into_parts();
+    result
+}
+
+fn write_append_payload(
+    writer: &mut impl Write,
+    fields: [u64; 5],
+    entries: &[LogEntry],
+) -> io::Result<()> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many log entries"))?;
+    writer.write_all(&[APPEND_ENTRIES_TAG])?;
+    for field in fields {
+        writer.write_all(&field.to_be_bytes())?;
+    }
+    writer.write_all(&count.to_be_bytes())?;
+    for entry in entries {
+        writer.write_all(&entry.term.to_be_bytes())?;
+        write_command(writer, &entry.command)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_snapshot_frame(
@@ -344,7 +420,7 @@ where
                 until_progress: LEADER_PROGRESS_BYTES,
                 on_progress: || on_leader_hint(term, leader_id),
             };
-            let reader = BufReader::with_capacity(body_len.min(64 * 1024), body);
+            let reader = BufReader::with_capacity(body_len.min(APPEND_BUFFER_BYTES), body);
             let mut decoder = Decoder::new(reader, body_len);
             let message = decode_append_entries(&mut decoder, term, leader_id)?;
             decoder.finish()?;
@@ -432,7 +508,7 @@ fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
             encoder.u32(*limit);
         }
         Message::Client(ClientRequest::Sequenced(request, mutation)) => {
-            encode_sequenced(&mut encoder, request, mutation, 6)?;
+            write_sequenced(&mut encoder.data, request, mutation, 6)?;
         }
         Message::Client(ClientRequest::Reconfigure {
             expected_index,
@@ -549,19 +625,17 @@ fn encode_message(message: &Message) -> io::Result<Vec<u8>> {
             entries,
             leader_commit,
         } => {
-            encoder.byte(APPEND_ENTRIES_TAG);
-            encoder.u64(*term);
-            encoder.u64(*leader_id);
-            encoder.u64(*previous_index);
-            encoder.u64(*previous_term);
-            encoder.u64(*leader_commit);
-            encoder.u32(u32::try_from(entries.len()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "too many log entries")
-            })?);
-            for entry in entries {
-                encoder.u64(entry.term);
-                encode_command(&mut encoder, &entry.command)?;
-            }
+            write_append_payload(
+                &mut encoder.data,
+                [
+                    *term,
+                    *leader_id,
+                    *previous_index,
+                    *previous_term,
+                    *leader_commit,
+                ],
+                entries,
+            )?;
         }
         Message::AppendResponse {
             term,
@@ -831,25 +905,24 @@ fn decode_append_entries(
     })
 }
 
-fn encode_command(encoder: &mut Encoder, command: &Command) -> io::Result<()> {
+fn write_command(writer: &mut impl Write, command: &Command) -> io::Result<()> {
     match command {
-        Command::Noop => encoder.byte(0),
+        Command::Noop => writer.write_all(&[0]),
         Command::Put(key, value) => {
-            encoder.byte(1);
-            encoder.bytes(key)?;
-            encoder.bytes(value)?;
+            writer.write_all(&[1])?;
+            write_bytes(writer, key)?;
+            write_bytes(writer, value)
         }
         Command::Delete(key) => {
-            encoder.byte(2);
-            encoder.bytes(key)?;
+            writer.write_all(&[2])?;
+            write_bytes(writer, key)
         }
-        Command::Sequenced(request, mutation) => encode_sequenced(encoder, request, mutation, 3)?,
+        Command::Sequenced(request, mutation) => write_sequenced(writer, request, mutation, 3),
         Command::Configuration { voters, outgoing } => {
-            encoder.byte(5);
-            encoder.bytes(&encode_configuration(voters, outgoing.as_ref()))?;
+            writer.write_all(&[5])?;
+            write_bytes(writer, &encode_configuration(voters, outgoing.as_ref()))
         }
     }
-    Ok(())
 }
 
 fn decode_command(decoder: &mut Decoder<impl Read>) -> io::Result<Command> {
@@ -869,8 +942,8 @@ fn decode_command(decoder: &mut Decoder<impl Read>) -> io::Result<Command> {
     }
 }
 
-fn encode_sequenced(
-    encoder: &mut Encoder,
+fn write_sequenced(
+    writer: &mut impl Write,
     request: &ClientSequence,
     mutation: &Mutation,
     put_tag: u8,
@@ -879,16 +952,21 @@ fn encode_sequenced(
         Mutation::Put(key, value) => (key, Some(value)),
         Mutation::Delete(key) => (key, None),
     };
-    encoder.byte(put_tag + u8::from(value.is_none()));
-    encoder
-        .data
-        .extend_from_slice(&request.client_id.to_be_bytes());
-    encoder.u64(request.sequence);
-    encoder.bytes(key)?;
+    writer.write_all(&[put_tag + u8::from(value.is_none())])?;
+    writer.write_all(&request.client_id.to_be_bytes())?;
+    writer.write_all(&request.sequence.to_be_bytes())?;
+    write_bytes(writer, key)?;
     if let Some(value) = value {
-        encoder.bytes(value)?;
+        write_bytes(writer, value)?;
     }
     Ok(())
+}
+
+fn write_bytes(writer: &mut impl Write, value: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(value.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "field is too large"))?;
+    writer.write_all(&length.to_be_bytes())?;
+    writer.write_all(value)
 }
 
 fn decode_sequenced(
@@ -924,11 +1002,7 @@ impl Encoder {
         self.data.extend_from_slice(&value.to_be_bytes());
     }
     fn bytes(&mut self, value: &[u8]) -> io::Result<()> {
-        let length = u32::try_from(value.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "field is too large"))?;
-        self.u32(length);
-        self.data.extend_from_slice(value);
-        Ok(())
+        write_bytes(&mut self.data, value)
     }
     fn string(&mut self, value: &str) -> io::Result<()> {
         self.bytes(value.as_bytes())
@@ -1319,5 +1393,91 @@ mod message_tests {
             assert_eq!(read_frame(&mut reader)?, next);
         }
         Ok(())
+    }
+
+    #[test]
+    fn append_frame_round_trips_all_commands_across_short_writes() -> io::Result<()> {
+        struct ShortWriter(Vec<u8>);
+
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = bytes.len().min(257);
+                self.0.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let request = ClientSequence {
+            client_id: u128::MAX - 17,
+            sequence: 27,
+        };
+        let entries: Vec<_> = [
+            Command::Noop,
+            Command::Put(b"large".to_vec(), vec![9; MAX_COALESCED_APPEND_BYTES + 1]),
+            Command::Delete(b"old".to_vec()),
+            Command::Sequenced(request, Mutation::Put(b"new".to_vec(), b"value".to_vec())),
+            Command::Sequenced(request, Mutation::Delete(b"stale".to_vec())),
+            Command::Configuration {
+                voters: Voters::new(vec![1, 2, 3])?,
+                outgoing: Some(Voters::new(vec![1, 2, 4])?),
+            },
+        ]
+        .into_iter()
+        .map(|command| LogEntry { term: 5, command })
+        .collect();
+        let mut output = ShortWriter(Vec::new());
+        write_append_frame(&mut output, [5, 2, 11, 4, 10], &entries)?;
+        let bytes = output.0;
+        assert_eq!(bytes[..4], frame_length(bytes.len() - 4)?);
+        assert_eq!(
+            decode_message(&bytes[4..])?,
+            Message::AppendEntries {
+                term: 5,
+                leader_id: 2,
+                previous_index: 11,
+                previous_term: 4,
+                leader_commit: 10,
+                entries,
+            },
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn append_frame_rejects_oversize_before_writing_and_discards_failed_buffer() {
+        #[derive(Default)]
+        struct BrokenWriter(usize);
+
+        impl Write for BrokenWriter {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = BrokenWriter::default();
+        let oversized = [LogEntry {
+            term: 1,
+            command: Command::Put(b"k".to_vec(), vec![0; MAX_FRAME_BYTES]),
+        }];
+        let error = write_append_frame(&mut writer, [1, 2, 0, 0, 0], &oversized).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(writer.0, 0);
+
+        let streamed = [LogEntry {
+            term: 1,
+            command: Command::Put(b"k".to_vec(), vec![0; MAX_COALESCED_APPEND_BYTES + 1]),
+        }];
+        let error = write_append_frame(&mut writer, [1, 2, 0, 0, 0], &streamed).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(writer.0, 1);
     }
 }
