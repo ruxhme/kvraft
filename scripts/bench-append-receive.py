@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a local follower receiving and durably acknowledging one AppendEntries batch."""
+"""Measure local follower append acknowledgements and conflict hints."""
 
 import argparse
 from contextlib import suppress
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+from statistics import median
 import struct
 import subprocess
 import sys
@@ -32,13 +33,17 @@ def append_frame(count, value_bytes, previous_index=0):
     return frame
 
 
-def append(connection, frame, expected_index):
+def exchange(connection, replies, frame):
     connection.sendall(frame)
+    length = struct.unpack("!I", replies.read(4))[0]
+    if length != APPEND_RESPONSE.size:
+        raise RuntimeError(f"unexpected response length {length}")
+    return APPEND_RESPONSE.unpack(replies.read(length))
+
+
+def append(connection, frame, expected_index):
     with connection.makefile("rb") as replies:
-        length = struct.unpack("!I", replies.read(4))[0]
-        if length != APPEND_RESPONSE.size:
-            raise RuntimeError(f"unexpected response length {length}")
-        response = APPEND_RESPONSE.unpack(replies.read(length))
+        response = exchange(connection, replies, frame)
     if response != (0x13, 1, 1, expected_index, 0):
         raise RuntimeError(f"unexpected append response {response}")
 
@@ -117,17 +122,70 @@ def probe(binary, backend, directory, value_bytes):
     }
 
 
+def conflict_probe(binary, backend, directory, conflicting_entries):
+    prefix_entries = 17
+    tail = prefix_entries + conflicting_entries
+    requests = 128
+
+    def frame(previous_index, previous_term, count=0, entries=b""):
+        header = APPEND_HEADER.pack(0x12, 2, 2, previous_index, previous_term, 0, count)
+        return struct.pack("!I", len(header) + len(entries)) + header + entries
+
+    def check(response, expected):
+        if response != expected:
+            raise RuntimeError(f"unexpected append response {response}, expected {expected}")
+
+    mismatch = frame(tail, 1)
+    reject = (0x13, 2, 0, 0, prefix_entries + 1)
+    heartbeat = frame(tail, 2)
+    accept = (0x13, 2, 1, tail, 0)
+
+    def receive(connection):
+        with connection.makefile("rb") as replies:
+            # Seed all retained entries before timing the heartbeat rejections.
+            entries = struct.pack("!QB", 1, 0) * prefix_entries
+            entries += struct.pack("!QB", 2, 0) * conflicting_entries
+            check(exchange(connection, replies, frame(0, 0, tail, entries)), accept)
+            check(exchange(connection, replies, mismatch), reject)
+            samples = []
+            for _ in range(requests):
+                started = time.monotonic_ns()
+                response = exchange(connection, replies, mismatch)
+                samples.append(time.monotonic_ns() - started)
+                check(response, reject)
+        return samples
+
+    def verify_restart(connection):
+        with connection.makefile("rb") as replies:
+            check(exchange(connection, replies, heartbeat), accept)
+            check(exchange(connection, replies, mismatch), reject)
+
+    samples, _ = run_follower(binary, backend, directory, receive)
+    run_follower(binary, backend, directory, verify_restart)
+    return {
+        "conflicting_entries": conflicting_entries,
+        "requests": requests,
+        "median_round_trip_us": round(median(samples) / 1000, 3),
+        "conflict_index": prefix_entries + 1,
+        "verified_restart": True,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: Path(path).resolve())
     parser.add_argument("--wal", choices=("blocking", "io_uring"), default="blocking")
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--conflict-hints", action="store_true",
+                        help="time conflicting heartbeats against short and long retained terms")
     args = parser.parse_args()
     if sys.platform not in ("darwin", "linux"):
         parser.error("RSS accounting supports macOS and Linux")
-    for value_bytes in (1024, 192 * 1024):
+    measure, fixtures = ((conflict_probe, (256, 524288)) if args.conflict_hints
+                         else (probe, (1024, 192 * 1024)))
+    for size in fixtures:
         with tempfile.TemporaryDirectory(prefix="kvraft-append-", dir=args.scratch) as temp:
-            print(json.dumps(probe(args.binary, args.wal, Path(temp), value_bytes)), flush=True)
+            print(json.dumps(measure(args.binary, args.wal, Path(temp), size)), flush=True)
 
 
 if __name__ == "__main__":
