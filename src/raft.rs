@@ -779,6 +779,11 @@ struct ProposalRequest {
     response: Sender<io::Result<u64>>,
 }
 
+enum ProposalEvent {
+    Write(ProposalRequest),
+    WakeForApply,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReadLeader {
     id: u64,
@@ -1205,7 +1210,7 @@ pub struct RaftNode {
     store: Store,
     persistence: Mutex<RaftPersistence>,
     core: Mutex<Core>,
-    proposal_sender: SyncSender<ProposalRequest>,
+    proposal_sender: SyncSender<ProposalEvent>,
     apply: Mutex<AppliedState>,
     replication: Replication,
     snapshot_installing: AtomicBool,
@@ -2318,7 +2323,15 @@ impl RaftNode {
         if changed && (contains_configuration || rewrite_from.is_some()) {
             core.refresh_membership();
         }
-        core.commit_index = core.commit_index.max(leader_commit.min(matched));
+        let new_commit = leader_commit.min(matched);
+        if new_commit > core.commit_index {
+            let was_idle = core.last_applied == core.commit_index;
+            core.commit_index = new_commit;
+            if was_idle {
+                // The worker checks for committed work before draining a full queue.
+                let _ = self.proposal_sender.try_send(ProposalEvent::WakeForApply);
+            }
+        }
         // The journal is durable. Replaying the state machine on the RPC
         // thread would hold up the next heartbeat on this peer stream.
         Ok((core.current_term, true, matched, 0))
@@ -3043,7 +3056,7 @@ impl RaftNode {
         }
         let (response, receiver) = mpsc::channel();
         self.proposal_sender
-            .send(ProposalRequest { command, response })
+            .send(ProposalEvent::Write(ProposalRequest { command, response }))
             .map_err(|_| io::Error::other("Raft proposal worker has stopped"))?;
         receiver
             .recv()
@@ -4264,7 +4277,7 @@ fn read_index_worker(node: Arc<RaftNode>, receiver: Receiver<ReadIndexRequest>) 
     }
 }
 
-fn proposal_worker(node: Arc<RaftNode>, receiver: Receiver<ProposalRequest>) {
+fn proposal_worker(node: Arc<RaftNode>, receiver: Receiver<ProposalEvent>) {
     loop {
         // Drain recovered commits on every role, even with no client traffic.
         // A busy queue must not starve application on a follower either.
@@ -4289,9 +4302,9 @@ fn proposal_worker(node: Arc<RaftNode>, receiver: Receiver<ProposalRequest>) {
             thread::sleep(Duration::from_millis(100));
         }
         let first = match receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok(request) => request,
+            Ok(ProposalEvent::Write(request)) => request,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(ProposalEvent::WakeForApply) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
         };
         let deadline = Instant::now() + PROPOSAL_BATCH_WINDOW;
         let mut batch = Vec::with_capacity(MAX_PROPOSAL_BATCH);
@@ -4302,8 +4315,9 @@ fn proposal_worker(node: Arc<RaftNode>, receiver: Receiver<ProposalRequest>) {
                 break;
             }
             match receiver.recv_timeout(remaining) {
-                Ok(request) => batch.push(request),
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                Ok(ProposalEvent::Write(request)) => batch.push(request),
+                Ok(ProposalEvent::WakeForApply)
+                | Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
                     break;
                 }
             }
@@ -5981,7 +5995,7 @@ mod applied_checkpoint_tests {
             RaftPersistence::open(&follower_directory)?;
         let follower_store = Store::open(follower_directory.join("kv"), StoreOptions::default())?;
         follower_store.put(b"stale", b"remove")?;
-        let (follower_proposals, _follower_receiver) = mpsc::sync_channel(1);
+        let (follower_proposals, follower_receiver) = mpsc::sync_channel(2);
         let mut follower_peers = BTreeMap::new();
         follower_peers.insert(1, "127.0.0.1:1".to_owned());
         let follower_connections = follower_peers
@@ -6109,6 +6123,14 @@ mod applied_checkpoint_tests {
                 },
             );
         }
+        assert!(matches!(
+            follower_receiver.try_recv(),
+            Ok(ProposalEvent::WakeForApply)
+        ));
+        assert!(matches!(
+            follower_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
         follower.apply_committed()?;
         assert_eq!(follower.store.get(b"stale")?, None);
         assert_eq!(follower.store.get(b"replicated")?, Some(replicated_value));
