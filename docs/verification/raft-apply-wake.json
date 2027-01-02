@@ -1,0 +1,176 @@
+{
+  "baseline_commit": "7f863ca726223cb0b6fd888af39c5f24b78adda7",
+  "candidate_commit": "b7c0d352221c6395297db6a0cf7429b5eac88546",
+  "sample_order": [
+    "baseline",
+    "candidate",
+    "candidate",
+    "baseline",
+    "candidate",
+    "baseline",
+    "baseline",
+    "candidate"
+  ],
+  "macos": {
+    "environment": "Apple M2, macOS 27.3 (26C62), Rust 1.96.0",
+    "binary_sha256": {
+      "baseline": "5b1899d26198b5fc61aa12400460984f6fb6f04aeb8a8692896446af63c2ec47",
+      "candidate": "a8ac3df6eb1f0adf7bbb4482ef5e4dea732782512810198d368ee4bb2613cd23"
+    },
+    "samples": [
+      {
+        "sample": 1,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 9979.626,
+        "p95_apply_us": 15900.334,
+        "verified_restart": true
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 3858.312,
+        "p95_apply_us": 4699.541,
+        "verified_restart": true
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 3863.896,
+        "p95_apply_us": 4517.333,
+        "verified_restart": true
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 9569.25,
+        "p95_apply_us": 15592.5,
+        "verified_restart": true
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 4109.688,
+        "p95_apply_us": 5254.417,
+        "verified_restart": true
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 10445.166,
+        "p95_apply_us": 16134.333,
+        "verified_restart": true
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 9320.459,
+        "p95_apply_us": 15073.583,
+        "verified_restart": true
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 3972.751,
+        "p95_apply_us": 5185.5,
+        "verified_restart": true
+      }
+    ]
+  },
+  "linux": {
+    "environment": "Ubuntu 24.04.5 ARM64 Lima guest, Linux 6.8.0-155-generic, Rust 1.88.0",
+    "binary_sha256": {
+      "baseline": "e3d74fea0b4f5a7024d335128f980ba64bcc7f5718011a6336e3539130088d46",
+      "candidate": "0ee19dfd5c1e70b4946923dd2b8c529f76725eada83289c68be6e0fde40f0711"
+    },
+    "samples": [
+      {
+        "sample": 1,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 7195.084,
+        "p95_apply_us": 11637.407,
+        "verified_restart": true
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 1576.318,
+        "p95_apply_us": 2586.616,
+        "verified_restart": true
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 1736.293,
+        "p95_apply_us": 2673.164,
+        "verified_restart": true
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 8438.121,
+        "p95_apply_us": 13037.577,
+        "verified_restart": true
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 1630.488,
+        "p95_apply_us": 2388.256,
+        "verified_restart": true
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 6694.631,
+        "p95_apply_us": 11532.237,
+        "verified_restart": true
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 7657.123,
+        "p95_apply_us": 12916.694,
+        "verified_restart": true
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "requests": 64,
+        "applied_index": 64,
+        "median_apply_us": 1825.774,
+        "p95_apply_us": 2641.237,
+        "verified_restart": true
+      }
+    ]
+  }
+}
