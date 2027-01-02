@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import json
 import math
 import os
 import socket
@@ -10,7 +11,7 @@ import time
 from contextlib import AsyncExitStack, closing, contextmanager
 from pathlib import Path
 
-from mixed_failover import add_workload_arguments, run_mixed, validate_workload
+from mixed_failover import Wire, add_workload_arguments, field, run_mixed, u32, validate_workload
 
 BIN = Path(__file__).resolve().parents[1] / "target/release/kvraft"
 NODES = (1, 2, 3)
@@ -99,6 +100,86 @@ async def stop(process):
     await process.wait()
 
 
+async def measure_append_catch_up(directory, options, endpoints, leader, elected, links):
+    count = options.append_catch_up_entries
+    follower = next(node for node in NODES if node != leader)
+    await elected(NODES, applied=1, expected=leader)
+
+    def row(index):
+        key = f"catch-up/{index:08d}".encode()
+        value = u32(index).ljust(options.value_bytes, b"x")
+        return key, value
+
+    async def status(wire, node):
+        return dict(item.split("=", 1) for item in Wire.text(await wire.request(node, b"\x01")).split())
+
+    async def seed(worker):
+        indexes = []
+        with closing(Wire(endpoints)) as wire:
+            for index in range(worker, count, options.workers):
+                key, value = row(index)
+                indexes.append(Wire.ack(await wire.request(leader, b"\x02" + field(key) + field(value))))
+        return indexes
+
+    with closing(Wire(endpoints)) as follower_wire, closing(Wire(endpoints)) as leader_wire:
+        start = await status(follower_wire, follower)
+        follower_wire.close()
+        paused = [link for edge, link in links.items() if follower in edge]
+        for link in paused:
+            link.cut()
+        try:
+            batches = await asyncio.gather(*(seed(worker) for worker in range(options.workers)))
+            indexes = sorted(index for batch in batches for index in batch)
+            before = await status(follower_wire, follower)
+            leader_status = await status(leader_wire, leader)
+            first_index = int(start["applied"]) + 1
+            assert indexes == list(range(first_index, first_index + count)), indexes[-8:]
+            assert before["applied"] == start["applied"], before
+            assert leader_status["commit"] == str(indexes[-1]), leader_status
+            assert leader_status["term"] == start["term"], leader_status
+        finally:
+            began = time.monotonic()
+            for link in paused:
+                link.enabled = True
+
+        deadline = began + 12
+        journal_ready = None
+        synced_before = int(before["log_entries_synced"])
+        while True:
+            after = await status(follower_wire, follower)
+            observed = time.monotonic()
+            if journal_ready is None and int(after["log_entries_synced"]) >= synced_before + count:
+                journal_ready = observed
+            if int(after["applied"]) >= indexes[-1]:
+                break
+            if observed >= deadline:
+                raise RuntimeError(f"follower stalled at index {after['applied']} of {indexes[-1]}")
+            await asyncio.sleep(0.005)
+        assert after["snapshot_index"] == "0", after
+        assert int(after["log_entries_synced"]) - synced_before == count, after
+        assert journal_ready is not None, after
+        assert after["leader"] == str(leader) and after["term"] == start["term"], after
+
+        page_size = 128
+        for offset in range(0, count, page_size):
+            end = min(offset + page_size, count)
+            page = [row(index) for index in range(offset, end)]
+            scan = b"\x05" + field(page[0][0]) + b"\x01" + field(row(end)[0]) + u32(len(page))
+            assert Wire.rows(await follower_wire.request(follower, scan)) == page, offset
+
+    result = {
+        "entries": count, "value_bytes": options.value_bytes, "workers": options.workers,
+        "first_index": indexes[0], "last_index": indexes[-1], "term": int(after["term"]),
+        "follower_start_index": int(start["applied"]), "follower_applied": int(after["applied"]),
+        "follower_log_syncs": int(after["log_syncs"]) - int(before["log_syncs"]),
+        "snapshot_index": int(after["snapshot_index"]), "wal_backend": after["wal_backend"],
+        "journal_catch_up_ms": round((journal_ready - began) * 1000, 3),
+        "applied_catch_up_ms": round((observed - began) * 1000, 3), "verified_rows": count,
+    }
+    (directory / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result), flush=True)
+
+
 async def run(directory, options):
     async with AsyncExitStack() as stack:
         reservations = {node: [] for node in NODES}
@@ -154,6 +235,9 @@ async def run(directory, options):
             if options.check_transfer_reply_loss:
                 env["KVRAFT_PRE_VOTE"] = "1"
                 env.setdefault("KVRAFT_ELECTION_TIMEOUT_BASE_MS", "3000")
+            if options.append_catch_up_entries is not None:
+                env.update(KVRAFT_PRE_VOTE="1", KVRAFT_FOLLOWER_READS="1")
+                env.setdefault("KVRAFT_ELECTION_TIMEOUT_BASE_MS", "1500")
             reserved = reservations.pop(node, ())
             spawn_options = {}
             if options.inherited_listeners and reserved:
@@ -168,11 +252,14 @@ async def run(directory, options):
                     listener_flags += ["--peer-listen", f"127.0.0.1:{peer_ports[node]}"]
                 for sock in reserved:
                     sock.close()
+            memtable_bytes = "4194304" if options.mixed_failover else "4096"
+            if options.append_catch_up_entries is not None:
+                memtable_bytes = str(16 * 1024 * 1024)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     options.binary, "node", "--id", str(node), *listener_flags,
                     "--peers", ",".join(peers[node]), "--data-dir", directory / str(node),
-                    "--memtable-bytes", "4194304" if options.mixed_failover else "4096",
+                    "--memtable-bytes", memtable_bytes,
                     "--compact-after-tables", "4" if options.mixed_failover else "2",
                     env=env, stdout=logs[node], stderr=logs[node], **spawn_options)
             finally:
@@ -276,6 +363,10 @@ async def run(directory, options):
         for node in NODES:
             await start(node)
         leader = await elected(NODES)
+        if options.append_catch_up_entries is not None:
+            endpoints = {node: ("127.0.0.1", port) for node, port in ports.items()}
+            await measure_append_catch_up(directory, options, endpoints, leader, elected, links)
+            return
         if options.mixed_failover:
             async def status(node):
                 return dict(field.split("=", 1) for field in (await client(node, "ping")).split())
@@ -611,6 +702,8 @@ if __name__ == "__main__":
     scenario.add_argument("--check-asymmetric-failover", action="store_true", help="check leader stepdown when only its successor can reach it")
     scenario.add_argument("--check-reply-loss", action="store_true", help="discard an acknowledged client reply, kill the leader, and retry")
     scenario.add_argument("--check-follower-read", action="store_true", help="check follower read barriers while replication is lagging or partitioned")
+    scenario.add_argument("--append-catch-up-entries", type=int, metavar="COUNT",
+                          help="measure a follower catching up on a retained AppendEntries backlog")
     scenario.add_argument("--check-small-snapshot-retry", action="store_true", help="hold one small snapshot acknowledgement until the leader reconnects")
     scenario.add_argument("--check-transfer-reply-loss", action="store_true", help="hold a TimeoutNow acknowledgement during a planned handoff")
     parser.add_argument("--max-ms", type=float, default=250, help="stalled peer latency check per operation")
@@ -630,6 +723,16 @@ if __name__ == "__main__":
     if opts.mixed_failover:
         validate_workload(parser, opts)
         opts.verify_follower_reads = True
+        opts.split_peer_listeners = True
+        opts.inherited_listeners = os.name == "posix"
+    if opts.append_catch_up_entries is not None:
+        count = opts.append_catch_up_entries
+        if not 1 <= count <= 16_384 or not 1 <= opts.workers <= 12 or not 4 <= opts.value_bytes <= 65_536:
+            parser.error("append catch-up requires 1 to 16,384 entries, 1 to 12 workers, and 4 to 65,536 bytes per value")
+        if opts.snapshot_every is None:
+            opts.snapshot_every = count + 1024
+        elif opts.snapshot_every <= count + 1:
+            parser.error("append catch-up requires a snapshot threshold above the backlog")
         opts.split_peer_listeners = True
         opts.inherited_listeners = os.name == "posix"
     with closing_output(opts.output_dir) as root:

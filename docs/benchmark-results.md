@@ -790,6 +790,23 @@ Each dense comparison used two samples per build. The short comparison ran 5,120
 
 The sparse probe measured identical compaction bytes for both builds. Median write-plus-flush throughput moved from 36.3 to 35.7 ops/s on macOS and from 326.8 to 270.6 ops/s in the Linux guest. In every promotion trial, the flush published before the promotion finished, and all 2,561 keys were verified after reopening. [Raw samples and binary checksums](verification/compaction-tombstones.json)
 
+### Retained-log follower catch-up
+
+The probe isolates one follower across all of its peer links. Twelve clients commit 4,096 distinct 1 KiB values through the remaining two voters. Every sample starts with a fresh three-node cluster, a 16 MiB MemTable on each node, and a snapshot threshold above the fixture. The leader stays in the same term. The follower starts one entry into the log and catches up over 16 journal syncs with a snapshot index of zero.
+
+    cargo build --release --all-features --locked
+    python3 scripts/partition-check.py --binary target/release/kvraft \
+        --append-catch-up-entries 4096 --value-bytes 1024 --workers 12
+
+Timing starts when the follower's links reopen. The probe polls local status to record when the follower has synced the final entry and when it has applied that entry. Scans then verify every value through the follower's quorum-confirmed read path. Four samples per build run in `ABBA BAAB` order against baseline `39fea6f`. macOS uses the blocking WAL and the Linux ARM64 guest uses io_uring.
+
+| Platform | Baseline median journal catch-up | Updated median journal catch-up | Baseline median applied catch-up | Updated median applied catch-up |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64 | 561.79 ms | 108.90 ms | 643.07 ms | 634.94 ms |
+| Linux ARM64 guest | 428.26 ms | 59.18 ms | 436.90 ms | 129.54 ms |
+
+Both builds performed the same 16 journal syncs and verified all 4,096 values in every sample. Applied catch-up improved in the Linux guest. The macOS applied-time ranges overlapped even though journal catch-up improved. The stalled-peer check on macOS also passed a write and verified read using the healthy quorum. Separate 64 KiB mixed-workload failover runs verified every replica after healing and after a full restart on both platforms. [Raw samples and failover evidence](verification/raft-catch-up.json)
+
 ### Buffered WAL recovery
 
 The recovery probe seeds two single-segment WAL fixtures using the baseline engine at `0c9b86a`. The small fixture has 262,144 records and 512 distinct keys. The large fixture has 1,024 records and 256 distinct keys. Values are 64 bytes and 64 KiB respectively, with deletes mixed in. Both builds use identical probe source and separate build directories. After a warm-up open for each build, each pair runs four samples per build in `ABBA BAAB` order. In each comparison, both builds reopen the same fixture, and the fixture checksum is checked again after the runs.
