@@ -790,6 +790,22 @@ Each dense comparison used two samples per build. The short comparison ran 5,120
 
 The sparse probe measured identical compaction bytes for both builds. Median write-plus-flush throughput moved from 36.3 to 35.7 ops/s on macOS and from 326.8 to 270.6 ops/s in the Linux guest. In every promotion trial, the flush published before the promotion finished, and all 2,561 keys were verified after reopening. [Raw samples and binary checksums](verification/compaction-tombstones.json)
 
+### Raft conflict hints
+
+The probe fills a fresh follower journal with 17 entries in term 1 and a suffix of 256 or 524,288 entries in term 2. It sends 128 empty AppendEntries requests over a persistent loopback peer connection. Each request supplies the last index with the wrong term and must return conflict index 18. The measured interval is the request and reply. Seeding and restart checks run outside the timer. After restart, a heartbeat with the correct term confirms the tail and the conflicting heartbeat must return the same hint.
+
+    cargo build --release --all-features --locked
+    python3 scripts/bench-append-receive.py target/release/kvraft --conflict-hints
+
+The comparison uses four samples per build in `ABBA BAAB` order against merged baseline `8f3ee41`. Each sample reports the median of its 128 requests. The macOS run uses the blocking WAL, and the Linux ARM64 guest uses io_uring.
+
+| Platform | 256 entries, baseline | 256 entries, updated | 524,288 entries, baseline | 524,288 entries, updated |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64 | 67.91 µs | 67.65 µs | 838.14 µs | 85.94 µs |
+| Linux ARM64 guest | 18.15 µs | 17.76 µs | 1,013.07 µs | 17.85 µs |
+
+The table reports the median across the four sample medians. Both builds returned conflict index 18 for every measured request and verified the retained journal after restart. The fixture leaves entries uncommitted to exercise a retained term without state-machine application. The timing covers the rejection round trip. [Raw samples and binary digests](verification/raft-conflict-hints.json)
+
 ### Retained-log follower catch-up
 
 The probe isolates one follower across all of its peer links. Twelve clients commit 4,096 distinct 1 KiB values through the remaining two voters. Every sample starts with a fresh three-node cluster, a 16 MiB MemTable on each node, and a snapshot threshold above the fixture. The leader stays in the same term. The follower starts one entry into the log and catches up over 16 journal syncs with a snapshot index of zero.
