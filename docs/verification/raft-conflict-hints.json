@@ -1,0 +1,320 @@
+{
+  "baseline_commit": "8f3ee41ef1e828726d2fc4474e8f8a1318594936",
+  "candidate_commit": "947105142535788e9401cb3a0243bd82bba8b30e",
+  "sample_order": [
+    "baseline",
+    "candidate",
+    "candidate",
+    "baseline",
+    "candidate",
+    "baseline",
+    "baseline",
+    "candidate"
+  ],
+  "macos": {
+    "environment": "Apple M2, macOS 27.3 (26C62), Rust 1.96.0",
+    "binary_sha256": {
+      "baseline": "6a7c386dd66d3b76735c1442fa98a9f25cae43f5a46a4da42920f7a22e312b2d",
+      "candidate": "81f28641681f44248f4e84c80f4654154df075798cc1bb5e11a89490c7b1fc4a"
+    },
+    "samples": [
+      {
+        "sample": 1,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 68.084,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 1,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 828.708,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 56.542,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 95.166,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 68.208,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 76.709,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 68.604,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 840.875,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 67.541,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 65.0,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 67.729,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 845.208,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 67.562,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 835.395,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 67.75,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 106.375,
+        "conflict_index": 18,
+        "verified_restart": true
+      }
+    ]
+  },
+  "linux": {
+    "environment": "Ubuntu 24.04.5 ARM64 Lima guest, Linux 6.8.0-155-generic, Rust 1.88.0",
+    "binary_sha256": {
+      "baseline": "b81e6535faf652e6974da27af93d781b76accadebd5347433ff44ba9671a3e24",
+      "candidate": "20bb32ea544284649dd638b95ef514a1b905e70e4f2aa6db9efda123bea10674"
+    },
+    "samples": [
+      {
+        "sample": 1,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 23.618,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 1,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 1040.34,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 17.771,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 2,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 17.688,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 17.646,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 3,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 17.314,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 18.062,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 4,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 985.8,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 17.98,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 5,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 18.021,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 17.918,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 6,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 941.745,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 18.229,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 7,
+        "build": "baseline",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 1054.118,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "conflicting_entries": 256,
+        "requests": 128,
+        "median_round_trip_us": 17.752,
+        "conflict_index": 18,
+        "verified_restart": true
+      },
+      {
+        "sample": 8,
+        "build": "candidate",
+        "conflicting_entries": 524288,
+        "requests": 128,
+        "median_round_trip_us": 18.002,
+        "conflict_index": 18,
+        "verified_restart": true
+      }
+    ]
+  }
+}

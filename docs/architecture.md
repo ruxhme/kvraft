@@ -64,6 +64,8 @@ Write batches and quorum reads check their starting term before accepting replic
 
 Each peer has its own replication worker. When a durable acknowledgement advances a peer's match index and the peer still trails the leader's log, the worker sends the next bounded batch immediately. A snapshot acknowledgement can start the same catch-up sequence. Idle peers, rejections, and non-advancing replies use the heartbeat interval or wake on a new replication request. Each worker has at most one outstanding RPC and rechecks the term and role before sending.
 
+When an AppendEntries prefix has the wrong term, the follower binary-searches its retained log for the first entry of that conflicting term. The search takes logarithmic time under the Raft lock. The snapshot boundary and the end of the local log have their own conflict hints.
+
 Sequenced writes carry a nonzero 128-bit client ID and a nonzero sequence number. The state machine retains the latest sequence, original commit index and mutation digest for each client. When the leader can see an already applied sequence, it confirms a fresh quorum before answering the retry from the session record. The matching retry returns the original index. Older sequences and attempts to reuse the current sequence for a different mutation return errors. Requests that reach the proposal path still undergo deduplication in log order, including within a batch. Session metadata is published only after applying the batch and writing any required applied checkpoint. Recovery rebuilds sessions from the applied journal prefix before replaying the suffix. Snapshot versions 2 and 3 carry sessions alongside the keyspace and checksum. The reader also accepts version 1 snapshots.
 
 ## Durability and consistency

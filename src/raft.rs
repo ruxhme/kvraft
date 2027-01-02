@@ -406,6 +406,33 @@ fn term_at(base_index: u64, base_term: u64, log: &[LogEntry], index: u64) -> Opt
     log.get(offset).map(|entry| entry.term)
 }
 
+fn append_conflict_index(
+    base_index: u64,
+    base_term: u64,
+    log: &[LogEntry],
+    previous_index: u64,
+    previous_term: u64,
+) -> Option<u64> {
+    if previous_index < base_index {
+        return Some(base_index.saturating_add(1));
+    }
+    if previous_index == base_index {
+        return (previous_term != base_term).then_some(base_index);
+    }
+    let last_index = last_log_index(base_index, log);
+    if previous_index > last_index {
+        return Some(last_index.saturating_add(1));
+    }
+    let offset = (previous_index - base_index - 1) as usize;
+    let local_term = log[offset].term;
+    if local_term == previous_term {
+        return None;
+    }
+    // Retained log terms are nondecreasing. Search up to the mismatched entry.
+    let first = log[..offset].partition_point(|entry| entry.term < local_term);
+    Some(base_index + first as u64 + 1)
+}
+
 fn log_is_up_to_date(core: &Core, candidate_index: u64, candidate_term: u64) -> bool {
     let local_index = last_log_index(core.base_index, &core.log);
     let local_term = term_at(core.base_index, core.base_term, &core.log, local_index).unwrap_or(0);
@@ -2178,13 +2205,12 @@ impl RaftNode {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.ensure_available()?;
-        let local_last_index = last_log_index(core.base_index, &core.log);
         if term == 0 || term < core.current_term {
             return Ok((
                 core.current_term,
                 false,
                 0,
-                local_last_index.saturating_add(1),
+                last_log_index(core.base_index, &core.log).saturating_add(1),
             ));
         }
         let contains_configuration = entries
@@ -2215,33 +2241,13 @@ impl RaftNode {
         core.role = Role::Follower;
         core.leader_id = Some(leader_id);
         core.election_deadline = Instant::now() + election_timeout(self.id);
-        let mut conflict_index = if previous_index < core.base_index {
-            Some(core.base_index.saturating_add(1))
-        } else if previous_index > local_last_index {
-            Some(local_last_index.saturating_add(1))
-        } else {
-            None
-        };
-        if conflict_index.is_none()
-            && term_at(core.base_index, core.base_term, &core.log, previous_index)
-                != Some(previous_term)
-        {
-            let local_term =
-                term_at(core.base_index, core.base_term, &core.log, previous_index).unwrap_or(0);
-            let mut first_conflict = previous_index;
-            while first_conflict > core.base_index.saturating_add(1)
-                && term_at(
-                    core.base_index,
-                    core.base_term,
-                    &core.log,
-                    first_conflict - 1,
-                ) == Some(local_term)
-            {
-                first_conflict -= 1;
-            }
-            conflict_index = Some(first_conflict);
-        }
-        if let Some(conflict) = conflict_index {
+        if let Some(conflict) = append_conflict_index(
+            core.base_index,
+            core.base_term,
+            &core.log,
+            previous_index,
+            previous_term,
+        ) {
             if term_changed
                 && let Err(error) =
                     self.persist_state(core.current_term, core.voted_for, &core.log, None)
@@ -4982,6 +4988,31 @@ mod applied_checkpoint_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn append_conflict_hint_preserves_term_and_snapshot_boundaries() {
+        let log: Vec<_> = [2, 2, 4, 4, 7]
+            .into_iter()
+            .map(|term| LogEntry {
+                term,
+                command: Command::Noop,
+            })
+            .collect();
+        for (index, term, expected) in [
+            (63, 2, Some(65)),
+            (64, 1, Some(64)),
+            (64, 2, None),
+            (66, 1, Some(65)),
+            (68, 3, Some(67)),
+            (68, 4, None),
+            (69, 8, Some(69)),
+            (72, 7, Some(70)),
+        ] {
+            assert_eq!(append_conflict_index(64, 2, &log, index, term), expected);
+        }
+        assert_eq!(append_conflict_index(0, 0, &[], 0, 0), None);
+        assert_eq!(append_conflict_index(0, 0, &[], 1, 1), Some(1));
+    }
 
     fn test_directory(label: &str) -> io::Result<PathBuf> {
         let id = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
